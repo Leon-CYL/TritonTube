@@ -1,3 +1,5 @@
+// nw.go
+
 package web
 
 import (
@@ -7,9 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"sort"
-	"strconv"
 	"sync"
 	"time"
 	"tritontube/internal/proto"
@@ -35,11 +35,7 @@ type storageRPCClient interface {
 	ListFiles(context.Context, *proto.BatchReadRequest, ...grpc.CallOption) (*proto.BatchReadResponse, error)
 	ReadFile(context.Context, *proto.ReadRequest, ...grpc.CallOption) (*proto.ReadResponse, error)
 	WriteFile(context.Context, *proto.WriteRequest, ...grpc.CallOption) (*proto.WriteResponse, error)
-	ReadFiles(context.Context, *proto.BatchReadRequest, ...grpc.CallOption) (*proto.BatchReadResponse, error)
-	WriteFiles(context.Context, *proto.BatchWriteRequest, ...grpc.CallOption) (*proto.BatchWriteResponse, error)
 }
-
-const storageBatchSize = 4
 
 var _ VideoContentService = (*NetworkVideoContentService)(nil)
 
@@ -64,15 +60,6 @@ func NewNetworkVideoContentService(storageServers []string) *NetworkVideoContent
 	}
 }
 
-func configuredMigrationWorkers() int {
-	const defaultWorkers = 8
-	value, err := strconv.Atoi(os.Getenv("MIGRATION_WORKERS"))
-	if err != nil || value < 1 {
-		return defaultWorkers
-	}
-	return value
-}
-
 func HashStringToUint64(key string) uint64 {
 	sum := sha256.Sum256([]byte(key))
 	return binary.BigEndian.Uint64(sum[:8])
@@ -94,9 +81,7 @@ func (ns *NetworkVideoContentService) Read(videoId string, filename string) ([]b
 		return nil, fmt.Errorf("no valid storage address found for %s", filepath)
 	}
 	hashLookupTime := time.Since(start)
-	if contentReadLoggingEnabled() {
-		log.Printf("Consistent hash lookup time: %.3f ms", durationMilliseconds(hashLookupTime))
-	}
+	log.Printf("Consistent hash lookup time: %.3f ms", durationMilliseconds(hashLookupTime))
 
 	conn, err := grpc.NewClient(
 		storageAddr,
@@ -122,58 +107,44 @@ func (ns *NetworkVideoContentService) Read(videoId string, filename string) ([]b
 		return nil, err
 	}
 	grpcTime := time.Since(start)
-	if contentReadLoggingEnabled() {
-		log.Printf("gRPC read file time: %.3f ms", durationMilliseconds(grpcTime))
-	}
+	log.Printf("gRPC read file time: %.3f ms", durationMilliseconds(grpcTime))
 
 	return response.Data, nil
 }
 
 func (ns *NetworkVideoContentService) Write(videoId string, filename string, data []byte) error {
-	count, err := ns.WriteBatch([]ContentFile{{VideoID: videoId, Filename: filename, Data: data}})
-	if err == nil && count != 1 {
-		return fmt.Errorf("wrote %d of 1 file", count)
+	filepath := videoId + "/" + filename
+	storageAddr := ns.FindStorageAddr(filepath)
+	if storageAddr == "" {
+		return fmt.Errorf("no valid storage address found for %s", filepath)
 	}
-	return err
-}
+	conn, err := grpc.NewClient(
+		storageAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(proto.MaxMessageSize),
+			grpc.MaxCallSendMsgSize(proto.MaxMessageSize),
+		),
+	)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
 
-func (ns *NetworkVideoContentService) WriteBatch(files []ContentFile) (int, error) {
-	grouped := make(map[string][]*proto.FileEntry)
-	for _, file := range files {
-		key := file.VideoID + "/" + file.Filename
-		storageAddr := ns.FindStorageAddr(key)
-		if storageAddr == "" {
-			return 0, fmt.Errorf("no valid storage address found for %s", key)
-		}
-		grouped[storageAddr] = append(grouped[storageAddr], &proto.FileEntry{
-			VideoId: file.VideoID, Filename: file.Filename, Data: file.Data,
-		})
+	client := proto.NewVideoContentStorageServiceClient(conn)
+
+	req := &proto.WriteRequest{
+		VideoId:  videoId,
+		Filename: filename,
+		Data:     data,
 	}
 
-	written := 0
-	for storageAddr, entries := range grouped {
-		client, closeClient, err := ns.dialNode(context.Background(), storageAddr)
-		if err != nil {
-			return written, fmt.Errorf("connect to storage node %s: %w", storageAddr, err)
-		}
-		for start := 0; start < len(entries); start += storageBatchSize {
-			end := min(start+storageBatchSize, len(entries))
-			response, writeErr := client.WriteFiles(context.Background(), &proto.BatchWriteRequest{Entries: entries[start:end]})
-			if writeErr != nil {
-				closeClient()
-				return written, fmt.Errorf("batch write to %s: %w", storageAddr, writeErr)
-			}
-			if response == nil || response.Cnt != uint32(end-start) {
-				closeClient()
-				return written, fmt.Errorf("batch write to %s wrote %d of %d files", storageAddr, response.GetCnt(), end-start)
-			}
-			written += int(response.Cnt)
-		}
-		if err := closeClient(); err != nil {
-			return written, err
-		}
+	_, err = client.WriteFile(context.Background(), req)
+	if err != nil {
+		return err
 	}
-	return written, nil
+
+	return nil
 }
 
 func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.AddNodeRequest) (*proto.AddNodeResponse, error) {
@@ -267,9 +238,11 @@ func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.Ad
 	count := len(filesToMigrate)
 	start = time.Now()
 
-	written, readTime, writeTime, err := migrateFilesBatch(ctx, srcClient, destClient, filesToMigrate)
-	log.Printf("AddNode batch ReadFiles time: %.3f ms", durationMilliseconds(readTime))
-	log.Printf("AddNode batch WriteFiles time: %.3f ms", durationMilliseconds(writeTime))
+	// Batch ReadFiles/WriteFiles migration is intentionally disabled for the
+	// Stage 0 sequential baseline. Transfer one file per RPC.
+	written, readTime, writeTime, err := migrateFilesSequential(ctx, srcClient, destClient, filesToMigrate)
+	log.Printf("AddNode sequential ReadFile time: %.3f ms", durationMilliseconds(readTime))
+	log.Printf("AddNode sequential WriteFile time: %.3f ms", durationMilliseconds(writeTime))
 	if err != nil {
 		return &proto.AddNodeResponse{MigratedFileCount: int32(written)}, err
 	}
@@ -326,12 +299,14 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 	peerTime := time.Since(start)
 	log.Printf("Peer look up time: %.3f ms\n", durationMilliseconds(peerTime))
 
+	// connect the source(removed) server
 	srcClient, closeSource, err := ns.dialNode(ctx, req.NodeAddress)
 	if err != nil {
 		return &proto.RemoveNodeResponse{MigratedFileCount: 0}, err
 	}
 	defer closeSource()
 
+	// connect the destination server
 	dstClient, closeDestination, err := ns.dialNode(ctx, peerAddr)
 	if err != nil {
 		return &proto.RemoveNodeResponse{MigratedFileCount: 0}, err
@@ -339,6 +314,7 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 	defer closeDestination()
 
 	start = time.Now()
+	// Assign files from the removed server to the neighbor server based on consistant hashing
 	response, err := srcClient.ListFiles(ctx, &proto.BatchReadRequest{})
 	if err != nil {
 		log.Printf("ListFiles RPC failed: %v\n", err)
@@ -352,9 +328,11 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 	log.Printf("Number of files: %v\n", len(response.Entries))
 
 	start = time.Now()
-	written, readTime, writeTime, err := migrateFilesBatch(ctx, srcClient, dstClient, response.Entries)
-	log.Printf("RemoveNode batch ReadFiles time: %.3f ms", durationMilliseconds(readTime))
-	log.Printf("RemoveNode batch WriteFiles time: %.3f ms", durationMilliseconds(writeTime))
+	// Batch ReadFiles/WriteFiles migration is intentionally disabled for the
+	// Stage 0 sequential baseline. Transfer one file per RPC.
+	written, readTime, writeTime, err := migrateFilesSequential(ctx, srcClient, dstClient, response.Entries)
+	log.Printf("RemoveNode sequential ReadFile time: %.3f ms", durationMilliseconds(readTime))
+	log.Printf("RemoveNode sequential WriteFile time: %.3f ms", durationMilliseconds(writeTime))
 	if err != nil {
 		return &proto.RemoveNodeResponse{MigratedFileCount: int32(written)}, err
 	}
@@ -376,106 +354,42 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 	return &proto.RemoveNodeResponse{MigratedFileCount: int32(len(response.Entries))}, nil
 }
 
-func migrateFilesBatch(
+func migrateFilesSequential(
 	ctx context.Context,
 	source storageRPCClient,
 	destination storageRPCClient,
 	entries []*proto.FileEntry,
 ) (int, time.Duration, time.Duration, error) {
-	type migrationBatch struct {
-		start    int
-		requests []*proto.ReadRequest
-	}
-	type migrationResult struct {
-		written   int
-		readTime  time.Duration
-		writeTime time.Duration
-		err       error
-	}
+	var totalReadTime time.Duration
+	var totalWriteTime time.Duration
 
-	workerCount := configuredMigrationWorkers()
-	batchCount := (len(entries) + storageBatchSize - 1) / storageBatchSize
-	workerCount = min(workerCount, batchCount)
-	if workerCount == 0 {
-		return 0, 0, 0, nil
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobs := make(chan migrationBatch)
-	results := make(chan migrationResult, batchCount)
-	var workers sync.WaitGroup
-
-	for range workerCount {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for batch := range jobs {
-				readStart := time.Now()
-				readResponse, err := source.ReadFiles(ctx, &proto.BatchReadRequest{Requests: batch.requests})
-				readTime := time.Since(readStart)
-				if err != nil {
-					results <- migrationResult{readTime: readTime, err: fmt.Errorf("read batch starting at file %d: %w", batch.start, err)}
-					cancel()
-					continue
-				}
-				if readResponse == nil || len(readResponse.Entries) != len(batch.requests) {
-					results <- migrationResult{readTime: readTime, err: fmt.Errorf("read batch starting at file %d returned %d of %d files", batch.start, len(readResponse.GetEntries()), len(batch.requests))}
-					cancel()
-					continue
-				}
-
-				writeStart := time.Now()
-				writeResponse, err := destination.WriteFiles(ctx, &proto.BatchWriteRequest{Entries: readResponse.Entries})
-				writeTime := time.Since(writeStart)
-				if err != nil {
-					results <- migrationResult{readTime: readTime, writeTime: writeTime, err: fmt.Errorf("write batch starting at file %d: %w", batch.start, err)}
-					cancel()
-					continue
-				}
-				if writeResponse == nil || writeResponse.Cnt != uint32(len(batch.requests)) {
-					results <- migrationResult{readTime: readTime, writeTime: writeTime, err: fmt.Errorf("write batch starting at file %d wrote %d of %d files", batch.start, writeResponse.GetCnt(), len(batch.requests))}
-					cancel()
-					continue
-				}
-				results <- migrationResult{written: int(writeResponse.Cnt), readTime: readTime, writeTime: writeTime}
-			}
-		}()
-	}
-
-	go func() {
-		defer close(jobs)
-		for start := 0; start < len(entries); start += storageBatchSize {
-			end := min(start+storageBatchSize, len(entries))
-			requests := make([]*proto.ReadRequest, 0, end-start)
-			for _, entry := range entries[start:end] {
-				requests = append(requests, &proto.ReadRequest{VideoId: entry.VideoId, Filename: entry.Filename})
-			}
-			select {
-			case jobs <- migrationBatch{start: start, requests: requests}:
-			case <-ctx.Done():
-				return
-			}
+	for index, entry := range entries {
+		readStart := time.Now()
+		readResponse, err := source.ReadFile(ctx, &proto.ReadRequest{
+			VideoId:  entry.VideoId,
+			Filename: entry.Filename,
+		})
+		totalReadTime += time.Since(readStart)
+		if err != nil {
+			return index, totalReadTime, totalWriteTime, fmt.Errorf("read %s/%s: %w", entry.VideoId, entry.Filename, err)
 		}
-	}()
+		if readResponse == nil {
+			return index, totalReadTime, totalWriteTime, fmt.Errorf("read %s/%s: empty response", entry.VideoId, entry.Filename)
+		}
 
-	go func() {
-		workers.Wait()
-		close(results)
-	}()
-
-	var written int
-	var totalReadTime, totalWriteTime time.Duration
-	var firstErr error
-	for result := range results {
-		written += result.written
-		totalReadTime += result.readTime
-		totalWriteTime += result.writeTime
-		if firstErr == nil && result.err != nil {
-			firstErr = result.err
+		writeStart := time.Now()
+		_, err = destination.WriteFile(ctx, &proto.WriteRequest{
+			VideoId:  entry.VideoId,
+			Filename: entry.Filename,
+			Data:     readResponse.Data,
+		})
+		totalWriteTime += time.Since(writeStart)
+		if err != nil {
+			return index, totalReadTime, totalWriteTime, fmt.Errorf("write %s/%s: %w", entry.VideoId, entry.Filename, err)
 		}
 	}
-	return written, totalReadTime, totalWriteTime, firstErr
+
+	return len(entries), totalReadTime, totalWriteTime, nil
 }
 
 func findStorageAddr(key string, storageIDs []uint64, storageServers map[uint64]string) string {

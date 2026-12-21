@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"fmt"
 	"html/template"
 	"io"
 	"log"
@@ -14,13 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
-)
-
-const (
-	uploadWorkerLimit = 64
-	uploadBatchSize   = 4
 )
 
 type server struct {
@@ -251,9 +244,6 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// storeDASHFiles uses a fixed-size worker pool. Each job reads a small group of
-// DASH files and sends it through one or more batch gRPC writes. The number of
-// goroutines and the in-memory data per job remain bounded for long videos.
 func (s *server) storeDASHFiles(videoID, dashDir string, entries []os.DirEntry) (int, int, error) {
 	regularEntries := make([]os.DirEntry, 0, len(entries))
 	for _, entry := range entries {
@@ -263,70 +253,17 @@ func (s *server) storeDASHFiles(videoID, dashDir string, entries []os.DirEntry) 
 	}
 
 	expectedCount := len(regularEntries)
-	if expectedCount == 0 {
-		return 0, 0, nil
-	}
-
-	jobs := make(chan []os.DirEntry)
-	workerCount := (expectedCount + uploadBatchSize - 1) / uploadBatchSize
-	if workerCount > uploadWorkerLimit {
-		workerCount = uploadWorkerLimit
-	}
-
-	var wg sync.WaitGroup
-	var resultMu sync.Mutex
-	writtenCount := 0
-	var firstErr error
-
-	worker := func() {
-		defer wg.Done()
-		for batch := range jobs {
-			files := make([]ContentFile, 0, len(batch))
-			for _, entry := range batch {
-				filename := entry.Name()
-				data, err := os.ReadFile(filepath.Join(dashDir, filename))
-				if err != nil {
-					resultMu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("read DASH file %s: %w", filename, err)
-					}
-					resultMu.Unlock()
-					files = nil
-					break
-				}
-				files = append(files, ContentFile{VideoID: videoID, Filename: filename, Data: data})
-			}
-			if len(files) == 0 {
-				continue
-			}
-
-			count, err := s.contentService.WriteBatch(files)
-			resultMu.Lock()
-			writtenCount += count
-			if err != nil && firstErr == nil {
-				firstErr = fmt.Errorf("store DASH batch: %w", err)
-			} else if err == nil && count != len(files) && firstErr == nil {
-				firstErr = fmt.Errorf("store DASH batch: wrote %d of %d files", count, len(files))
-			}
-			resultMu.Unlock()
+	for i, entry := range regularEntries {
+		name := entry.Name()
+		data, err := os.ReadFile(filepath.Join(dashDir, name))
+		if err != nil {
+			return i, expectedCount, err
+		}
+		if err := s.contentService.Write(videoID, name, data); err != nil {
+			return i, expectedCount, err
 		}
 	}
-
-	wg.Add(workerCount)
-	for range workerCount {
-		go worker()
-	}
-	for start := 0; start < len(regularEntries); start += uploadBatchSize {
-		end := start + uploadBatchSize
-		if end > len(regularEntries) {
-			end = len(regularEntries)
-		}
-		jobs <- regularEntries[start:end]
-	}
-	close(jobs)
-	wg.Wait()
-
-	return writtenCount, expectedCount, firstErr
+	return expectedCount, expectedCount, nil
 }
 
 func (s *server) handleVideo(w http.ResponseWriter, r *http.Request) {

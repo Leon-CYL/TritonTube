@@ -160,7 +160,6 @@ services:
       REDIS_ADDR: redis:6379
       REDIS_CACHE_ENABLED: ${REDIS_CACHE_ENABLED:-true}
       QUIET_CONTENT_READ_LOGS: ${QUIET_CONTENT_READ_LOGS:-false}
-      MIGRATION_WORKERS: ${MIGRATION_WORKERS:-8}
     depends_on:
       etcd1:
         condition: service_healthy

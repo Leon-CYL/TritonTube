@@ -7,26 +7,8 @@ docker compose up --build --detach
 docker compose logs --follow web storage1 storage2 storage3
 ```
 
-In another terminal, upload the normalized 15-minute benchmark video. Use a
-new filename for every run because the filename determines the video ID.
-
-The benchmark file is generated locally and is ignored by Git. Create it
-before running the upload command (this can take several minutes):
-
-```bash
-mkdir -p data/benchmark
-ffmpeg \
-  -f lavfi -i 'testsrc2=size=1280x720:rate=30' \
-  -f lavfi -i 'sine=frequency=1000:sample_rate=48000' \
-  -t 00:15:00 \
-  -c:v libx264 -preset veryfast -pix_fmt yuv420p \
-  -c:a aac -b:a 128k \
-  -movflags +faststart \
-  data/benchmark/15.mp4
-```
-
-If you already have a suitable video, copy it to `data/benchmark/15.mp4`
-instead. Confirm that the file exists with `ls -lh data/benchmark/15.mp4`.
+In another terminal, upload a lecture clip from `data/`. Use a new filename
+for every run because the filename determines the video ID.
 
 ```bash
 curl \
@@ -34,7 +16,7 @@ curl \
   --show-error \
   --output /dev/null \
   --write-out '%{http_code} %{size_upload} %{time_total}\n' \
-  --form "file=@data/benchmark/15.mp4;filename=bench-15-profile-1.mp4" \
+  --form "file=@data/Lec01-Part1.mp4" \
   http://localhost:8080/upload |
 awk '{printf "HTTP status: %s\nUploaded bytes: %s\nClient time: %.3f ms\n", $1, $2, $3 * 1000}'
 ```
@@ -47,7 +29,7 @@ curl \
   --show-error \
   --output /dev/null \
   --write-out '%{http_code} %{size_download} %{time_total}\n' \
-  http://localhost:8080/content/bench-15-profile-1/manifest.mpd |
+  http://localhost:8080/content/Lec01-Part1/manifest.mpd |
 awk '{printf "HTTP status: %s\nDownloaded bytes: %s\nClient time: %.3f ms\n", $1, $2, $3 * 1000}'
 ```
 
@@ -59,7 +41,7 @@ curl \
   --show-error \
   --output /dev/null \
   --write-out '%{http_code} %{size_download} %{time_total}\n' \
-  http://localhost:8080/content/bench-15-profile-1/chunk-0-00001.m4s |
+  http://localhost:8080/content/Lec01-Part1/chunk-0-00001.m4s |
 awk '{printf "HTTP status: %s\nDownloaded bytes: %s\nClient time: %.3f ms\n", $1, $2, $3 * 1000}'
 ```
 
@@ -112,14 +94,14 @@ In another terminal, confirm the current storage membership:
 docker compose --profile tools run --rm admin list web:3343
 ```
 
-Profile batched file transfer while removing `storage3`:
+Profile sequential file transfer while removing `storage3`:
 
 ```bash
 docker compose --profile tools run --rm \
   admin remove web:3343 storage3:8090
 ```
 
-Profile batched file transfer while adding `storage3` back:
+Profile sequential file transfer while adding `storage3` back:
 
 ```bash
 docker compose --profile tools run --rm \
@@ -127,7 +109,7 @@ docker compose --profile tools run --rm \
 ```
 
 Keep the `storage3` container running during both operations. The web logs
-report `ListFiles`, batch `ReadFiles`, batch `WriteFiles`, total migration,
+report `ListFiles`, sequential `ReadFile`, sequential `WriteFile`, total migration,
 average-per-file, and complete operation latency in milliseconds.
 
 ### Run tests in Docker

@@ -82,10 +82,6 @@ func (c *CachedContentService) Write(
 	return c.next.Write(videoID, filename, data)
 }
 
-func (c *CachedContentService) WriteBatch(files []ContentFile) (int, error) {
-	return c.next.WriteBatch(files)
-}
-
 func (c *CachedContentService) Stats() CacheStats {
 	hits := c.hits.Load()
 	misses := c.misses.Load()

@@ -1,8 +1,6 @@
--- Reproducible 80/20 workload across three 15-minute videos.
--- Each video has 225 four-second segments. Segment numbers 1-45 are the hot
--- 20%; 46-225 are the remaining 80%.
+-- Pass the number of video chunks for each lecture part after wrk's --.
 local thread_id = 0
-local videos = { "baseline", "baseline2", "baseline3" }
+local counts = {}
 
 function setup(thread)
   thread:set("thread_id", thread_id)
@@ -10,16 +8,22 @@ function setup(thread)
 end
 
 function init(args)
+  for i = 1, 4 do
+    counts[i] = assert(tonumber(args[i]), "expected four lecture chunk counts")
+    assert(counts[i] >= 2, "each lecture needs at least two chunks")
+  end
   math.randomseed(42 + thread_id)
 end
 
 request = function()
-  local video = videos[math.random(#videos)]
+  local part = math.random(#counts)
+  local video = "Lec01-Part" .. part
+  local hot = math.ceil(counts[part] * 0.2)
   local segment
   if math.random(100) <= 80 then
-    segment = math.random(1, 45)
+    segment = math.random(1, hot)
   else
-    segment = math.random(46, 225)
+    segment = math.random(hot + 1, counts[part])
   end
 
   local filename = string.format("chunk-0-%05d.m4s", segment)
