@@ -8,8 +8,8 @@ TritonTube is a distributed video-streaming application written in Go. It
 transcodes uploaded videos into MPEG-DASH content with FFmpeg, distributes
 manifests and segments across filesystem-backed gRPC storage nodes using
 consistent hashing, and stores video metadata in an etcd cluster. A Redis
-cache accelerates popular segment reads. The Stage 0 baseline uploads and
-migrates one file at a time using individual gRPC calls.
+cache accelerates popular segment reads. Uploads and migrations use
+bounded worker pools and batched gRPC calls.
 
 ## Architecture
 

@@ -94,14 +94,14 @@ In another terminal, confirm the current storage membership:
 docker compose --profile tools run --rm admin list web:3343
 ```
 
-Profile sequential file transfer while removing `storage3`:
+Profile batched file transfer while removing `storage3`:
 
 ```bash
 docker compose --profile tools run --rm \
   admin remove web:3343 storage3:8090
 ```
 
-Profile sequential file transfer while adding `storage3` back:
+Profile batched file transfer while adding `storage3` back:
 
 ```bash
 docker compose --profile tools run --rm \
@@ -109,7 +109,7 @@ docker compose --profile tools run --rm \
 ```
 
 Keep the `storage3` container running during both operations. The web logs
-report `ListFiles`, sequential `ReadFile`, sequential `WriteFile`, total migration,
+report `ListFiles`, batch `ReadFiles`, batch `WriteFiles`, total migration,
 average-per-file, and complete operation latency in milliseconds.
 
 ### Run tests in Docker
