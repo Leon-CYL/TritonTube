@@ -1,10 +1,8 @@
 package web
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"mime/multipart"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -145,20 +143,11 @@ func TestRequestCancellationStopsTranscoding(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "ffmpeg"), []byte("#!/bin/sh\n: > \"$STARTED\"\nexec sleep 10\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	var body bytes.Buffer
-	form := multipart.NewWriter(&body)
-	if _, err := form.CreateFormFile("file", "clip.mp4"); err != nil {
-		t.Fatal(err)
-	}
-	if err := form.Close(); err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	req := httptest.NewRequestWithContext(ctx, "POST", "/upload", &body)
-	req.Header.Set("Content-Type", form.FormDataContentType())
+	req := uploadRequest(t, ctx, "clip", nil)
 	metadata := &uploadReservation{}
-	s := server{metadataService: metadata}
+	s := NewServer(metadata, nil)
 	done := make(chan struct{})
 	go func() { defer close(done); s.handleUpload(httptest.NewRecorder(), req) }()
 	deadline := time.Now().Add(3 * time.Second)
@@ -174,6 +163,9 @@ func TestRequestCancellationStopsTranscoding(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
+		if len(s.ffmpegSlots) != 0 {
+			t.Fatal("canceled transcoder retained its slot")
+		}
 		if !metadata.failed {
 			t.Fatal("failed upload cleanup did not get a live bounded context")
 		}

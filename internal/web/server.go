@@ -22,6 +22,10 @@ import (
 const (
 	uploadWorkerLimit = 64
 	uploadBatchSize   = 4
+
+	maxUploadSize       = 512 * 1024 * 1024 // 512 MiB
+	maxMultipartMemory  = 8 * 1024 * 1024   // 8 MiB
+	maxConcurrentFFmpeg = 2
 )
 
 type server struct {
@@ -31,8 +35,9 @@ type server struct {
 	metadataService VideoMetadataService
 	contentService  VideoContentService
 
-	mux        *http.ServeMux
-	httpServer *http.Server
+	ffmpegSlots chan struct{}
+	mux         *http.ServeMux
+	httpServer  *http.Server
 }
 
 type VideoData struct {
@@ -54,6 +59,7 @@ func NewServer(
 		metadataService: metadataService,
 		contentService:  contentService,
 		mux:             mux,
+		ffmpegSlots:     make(chan struct{}, maxConcurrentFFmpeg),
 	}
 	mux.HandleFunc("/upload", s.handleUpload)
 	mux.HandleFunc("/videos/", s.handleVideo)
@@ -118,12 +124,31 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize+1024*1024)
+
+	if err := r.ParseMultipartForm(maxMultipartMemory); err != nil {
+		var sizeErr *http.MaxBytesError
+
+		if errors.As(err, &sizeErr) {
+			http.Error(w, "Upload exceeds maximum size", http.StatusRequestEntityTooLarge)
+			return
+		}
+
+		http.Error(w, "Invalid multipart form", http.StatusBadRequest)
+		return
+	}
+
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		http.Error(w, "Error retrieving file", http.StatusBadRequest)
 		return
 	}
 	defer file.Close()
+
+	if header.Size > maxUploadSize {
+		http.Error(w, "Video exceeds 512 MiB limit", http.StatusRequestEntityTooLarge)
+		return
+	}
 
 	videoId = strings.TrimSuffix(header.Filename, filepath.Ext(header.Filename))
 
@@ -132,20 +157,12 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	revision, err := s.metadataService.BeginUpload(r.Context(), videoId)
 
 	if errors.Is(err, ErrVideoExists) {
-		http.Error(
-			w,
-			"Video ID already exists",
-			http.StatusConflict,
-		)
+		http.Error(w, "Video ID already exists", http.StatusConflict)
 		return
 	}
 
 	if err != nil {
-		http.Error(
-			w,
-			"Failed to reserve video ID",
-			http.StatusInternalServerError,
-		)
+		http.Error(w, "Failed to reserve video ID", http.StatusInternalServerError)
 		return
 	}
 	totalCheckTime := time.Since(start)
@@ -229,7 +246,6 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	manifestPath := filepath.Join(dashDir, "manifest.mpd")
 
-	start = time.Now()
 	cmd := exec.CommandContext(r.Context(), "ffmpeg",
 		"-i", videoPath, // input file
 		"-c:v", "libx264", // video codec
@@ -251,12 +267,26 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		manifestPath, // output manifest file path
 	)
 
-	if output, err := cmd.CombinedOutput(); err != nil {
-		http.Error(w, "Error generating DASH content: "+err.Error()+"\n"+string(output), http.StatusInternalServerError)
+	waitStart := time.Now()
+	select {
+	case s.ffmpegSlots <- struct{}{}:
+	case <-r.Context().Done():
 		return
 	}
+	log.Printf("FFmpeg queue wait time: %.3f ms", durationMilliseconds(time.Since(waitStart)))
+
+	start = time.Now()
+	output, err := func() ([]byte, error) {
+		defer func() { <-s.ffmpegSlots }()
+		return cmd.CombinedOutput()
+	}()
 	totalFFmpegTime := time.Since(start)
 	log.Printf("FFmpeg transcoding time: %.3f ms", durationMilliseconds(totalFFmpegTime))
+	if err != nil {
+		log.Printf("FFmpeg failed: %v\n%s", err, output)
+		http.Error(w, "Error generating DASH content", http.StatusInternalServerError)
+		return
+	}
 
 	start = time.Now()
 	entries, err := os.ReadDir(dashDir)
