@@ -363,7 +363,7 @@ func TestWriteBatchGroupsFilesByOwnerAndBoundsRPCSize(t *testing.T) {
 		})
 	}
 
-	written, err := service.WriteBatch(files)
+	written, err := service.WriteBatch(t.Context(), files)
 	if err != nil {
 		t.Fatalf("WriteBatch failed: %v", err)
 	}

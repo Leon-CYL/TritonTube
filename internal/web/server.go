@@ -74,7 +74,7 @@ func (s *server) Shutdown(ctx context.Context) error {
 }
 
 func (s *server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	videos, err := s.metadataService.List()
+	videos, err := s.metadataService.List(r.Context())
 	if err != nil {
 		http.Error(w, "Failed to retrieve video list", http.StatusInternalServerError)
 		return
@@ -159,8 +159,9 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 
 		ctx, cancel := context.WithTimeout(
-			context.Background(),
-			5*time.Second,
+			// Record failure even when the client disconnects.
+			context.WithoutCancel(r.Context()),
+			metadataTimeout,
 		)
 		defer cancel()
 
@@ -220,7 +221,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	manifestPath := filepath.Join(dashDir, "manifest.mpd")
 
 	start = time.Now()
-	cmd := exec.Command("ffmpeg",
+	cmd := exec.CommandContext(r.Context(), "ffmpeg",
 		"-i", videoPath, // input file
 		"-c:v", "libx264", // video codec
 		"-preset", "veryfast", // faster software encoding
@@ -258,7 +259,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	log.Printf("DASH files scan time: %.3f ms", durationMilliseconds(totalScanTime))
 
 	start = time.Now()
-	fileCount, expectedCount, uploadErr := s.storeDASHFiles(videoId, dashDir, entries)
+	fileCount, expectedCount, uploadErr := s.storeDASHFiles(r.Context(), videoId, dashDir, entries)
 
 	if uploadErr != nil {
 		log.Printf("DASH upload failed after storing %d/%d files: %v", fileCount, expectedCount, uploadErr)
@@ -303,7 +304,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 // storeDASHFiles uses a fixed-size worker pool. Each job reads a small group of
 // DASH files and sends it through one or more batch gRPC writes. The number of
 // goroutines and the in-memory data per job remain bounded for long videos.
-func (s *server) storeDASHFiles(videoID, dashDir string, entries []os.DirEntry) (int, int, error) {
+func (s *server) storeDASHFiles(ctx context.Context, videoID, dashDir string, entries []os.DirEntry) (int, int, error) {
 	regularEntries := make([]os.DirEntry, 0, len(entries))
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -313,7 +314,7 @@ func (s *server) storeDASHFiles(videoID, dashDir string, entries []os.DirEntry) 
 
 	expectedCount := len(regularEntries)
 	if expectedCount == 0 {
-		return 0, 0, nil
+		return 0, 0, ctx.Err()
 	}
 
 	jobs := make(chan []os.DirEntry)
@@ -330,6 +331,9 @@ func (s *server) storeDASHFiles(videoID, dashDir string, entries []os.DirEntry) 
 	worker := func() {
 		defer wg.Done()
 		for batch := range jobs {
+			if ctx.Err() != nil {
+				return
+			}
 			files := make([]ContentFile, 0, len(batch))
 			for _, entry := range batch {
 				filename := entry.Name()
@@ -349,7 +353,10 @@ func (s *server) storeDASHFiles(videoID, dashDir string, entries []os.DirEntry) 
 				continue
 			}
 
-			count, err := s.contentService.WriteBatch(files)
+			if ctx.Err() != nil {
+				return
+			}
+			count, err := s.contentService.WriteBatch(ctx, files)
 			resultMu.Lock()
 			writtenCount += count
 			if err != nil && firstErr == nil {
@@ -365,16 +372,21 @@ func (s *server) storeDASHFiles(videoID, dashDir string, entries []os.DirEntry) 
 	for range workerCount {
 		go worker()
 	}
+dispatch:
 	for start := 0; start < len(regularEntries); start += uploadBatchSize {
-		end := start + uploadBatchSize
-		if end > len(regularEntries) {
-			end = len(regularEntries)
+		end := min(start+uploadBatchSize, len(regularEntries))
+		select {
+		case jobs <- regularEntries[start:end]:
+		case <-ctx.Done():
+			break dispatch
 		}
-		jobs <- regularEntries[start:end]
 	}
 	close(jobs)
 	wg.Wait()
 
+	if firstErr == nil {
+		firstErr = ctx.Err()
+	}
 	return writtenCount, expectedCount, firstErr
 }
 
@@ -386,7 +398,7 @@ func (s *server) handleVideo(w http.ResponseWriter, r *http.Request) {
 	videoId := r.URL.Path[len("/videos/"):]
 	log.Println("Video ID:", videoId)
 
-	metadata, err := s.metadataService.Read(videoId)
+	metadata, err := s.metadataService.Read(r.Context(), videoId)
 
 	if err != nil {
 		http.Error(w, "Metadata service unavailable", http.StatusServiceUnavailable)
@@ -449,7 +461,7 @@ func (s *server) handleVideoContent(w http.ResponseWriter, r *http.Request) {
 		log.Println("Video ID:", videoId, "Filename:", filename)
 	}
 
-	metadata, err := s.metadataService.Read(videoId)
+	metadata, err := s.metadataService.Read(r.Context(), videoId)
 
 	if err != nil {
 		http.Error(w, "Metadata service unavailable", http.StatusServiceUnavailable)
@@ -461,7 +473,7 @@ func (s *server) handleVideoContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	content, err := s.contentService.Read(videoId, filename)
+	content, err := s.contentService.Read(r.Context(), videoId, filename)
 
 	if err != nil || content == nil || len(content) == 0 {
 		log.Println("Video content not Found: " + filename)

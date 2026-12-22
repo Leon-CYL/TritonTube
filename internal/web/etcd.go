@@ -10,6 +10,8 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
+const metadataTimeout = 5 * time.Second
+
 type EtcdVideoMetadataService struct {
 	etcdClient *clientv3.Client
 }
@@ -37,8 +39,10 @@ func (es *EtcdVideoMetadataService) Close() error {
 	return es.etcdClient.Close()
 }
 
-func (es *EtcdVideoMetadataService) Read(videoId string) (*VideoMetadata, error) {
-	res, err := es.etcdClient.Get(context.Background(), videoId)
+func (es *EtcdVideoMetadataService) Read(ctx context.Context, videoId string) (*VideoMetadata, error) {
+	ctx, cancel := context.WithTimeout(ctx, metadataTimeout)
+	defer cancel()
+	res, err := es.etcdClient.Get(ctx, videoId)
 
 	if err != nil {
 		fmt.Printf("Read Error: %v\n", err)
@@ -60,6 +64,8 @@ func (es *EtcdVideoMetadataService) Read(videoId string) (*VideoMetadata, error)
 }
 
 func (es *EtcdVideoMetadataService) BeginUpload(ctx context.Context, videoID string) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, metadataTimeout)
+	defer cancel()
 
 	metadata := VideoMetadata{
 		Id:     videoID,
@@ -94,6 +100,8 @@ func (es *EtcdVideoMetadataService) BeginUpload(ctx context.Context, videoID str
 }
 
 func (es *EtcdVideoMetadataService) CompleteUpload(ctx context.Context, videoID string, revision int64) error {
+	ctx, cancel := context.WithTimeout(ctx, metadataTimeout)
+	defer cancel()
 
 	metadata := VideoMetadata{
 		Id:         videoID,
@@ -131,6 +139,8 @@ func (es *EtcdVideoMetadataService) CompleteUpload(ctx context.Context, videoID 
 }
 
 func (es *EtcdVideoMetadataService) FailUpload(ctx context.Context, videoID string, revision int64) error {
+	ctx, cancel := context.WithTimeout(ctx, metadataTimeout)
+	defer cancel()
 	metadata := VideoMetadata{
 		Id:     videoID,
 		Status: VideoFailed,
@@ -165,8 +175,10 @@ func (es *EtcdVideoMetadataService) FailUpload(ctx context.Context, videoID stri
 	return nil
 }
 
-func (es *EtcdVideoMetadataService) List() ([]VideoMetadata, error) {
-	res, err := es.etcdClient.Get(context.Background(), "", clientv3.WithPrefix())
+func (es *EtcdVideoMetadataService) List(ctx context.Context) ([]VideoMetadata, error) {
+	ctx, cancel := context.WithTimeout(ctx, metadataTimeout)
+	defer cancel()
+	res, err := es.etcdClient.Get(ctx, "", clientv3.WithPrefix())
 
 	if err != nil {
 		fmt.Printf("Create Error: %v\n", err)

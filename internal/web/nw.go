@@ -19,11 +19,19 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+const (
+	storageDialTimeout  = 3 * time.Second
+	storageReadTimeout  = 3 * time.Second
+	storageWriteTimeout = 5 * time.Second
+	migrationRPCTimeout = 10 * time.Second
+	migrationTimeout    = 5 * time.Minute
+)
+
 // NetworkVideoContentService implements VideoContentService using a network of nodes.
 type NetworkVideoContentService struct {
 	proto.UnimplementedVideoContentAdminServiceServer
 	mu             sync.RWMutex
-	membershipMu   sync.Mutex
+	membershipSlot chan struct{}
 	storageIds     []uint64
 	storageServers map[uint64]string
 	pendingWrites  map[string][]*proto.FileEntry
@@ -58,6 +66,7 @@ func NewNetworkVideoContentService(storageServers []string) *NetworkVideoContent
 	})
 
 	return &NetworkVideoContentService{
+		membershipSlot: make(chan struct{}, 1),
 		storageIds:     storageIds,
 		storageServers: servers,
 		pendingWrites:  make(map[string][]*proto.FileEntry),
@@ -85,7 +94,7 @@ func (ns *NetworkVideoContentService) FindStorageAddr(str string) string {
 	return findStorageAddr(str, ns.storageIds, ns.storageServers)
 }
 
-func (ns *NetworkVideoContentService) Read(videoId string, filename string) ([]byte, error) {
+func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, filename string) ([]byte, error) {
 	filepath := videoId + "/" + filename
 
 	start := time.Now()
@@ -114,7 +123,9 @@ func (ns *NetworkVideoContentService) Read(videoId string, filename string) ([]b
 	client := proto.NewVideoContentStorageServiceClient(conn)
 
 	start = time.Now()
-	response, err := client.ReadFile(context.Background(), &proto.ReadRequest{
+	rpcCtx, cancel := context.WithTimeout(ctx, storageReadTimeout)
+	defer cancel()
+	response, err := client.ReadFile(rpcCtx, &proto.ReadRequest{
 		VideoId:  videoId,
 		Filename: filename,
 	})
@@ -129,15 +140,15 @@ func (ns *NetworkVideoContentService) Read(videoId string, filename string) ([]b
 	return response.Data, nil
 }
 
-func (ns *NetworkVideoContentService) Write(videoId string, filename string, data []byte) error {
-	count, err := ns.WriteBatch([]ContentFile{{VideoID: videoId, Filename: filename, Data: data}})
+func (ns *NetworkVideoContentService) Write(ctx context.Context, videoId string, filename string, data []byte) error {
+	count, err := ns.WriteBatch(ctx, []ContentFile{{VideoID: videoId, Filename: filename, Data: data}})
 	if err == nil && count != 1 {
 		return fmt.Errorf("wrote %d of 1 file", count)
 	}
 	return err
 }
 
-func (ns *NetworkVideoContentService) WriteBatch(files []ContentFile) (int, error) {
+func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []ContentFile) (int, error) {
 	grouped := make(map[string][]*proto.FileEntry)
 	for _, file := range files {
 		key := file.VideoID + "/" + file.Filename
@@ -152,13 +163,15 @@ func (ns *NetworkVideoContentService) WriteBatch(files []ContentFile) (int, erro
 
 	written := 0
 	for storageAddr, entries := range grouped {
-		client, closeClient, err := ns.dialNode(context.Background(), storageAddr)
+		client, closeClient, err := ns.dialNode(ctx, storageAddr)
 		if err != nil {
 			return written, fmt.Errorf("connect to storage node %s: %w", storageAddr, err)
 		}
 		for start := 0; start < len(entries); start += storageBatchSize {
 			end := min(start+storageBatchSize, len(entries))
-			response, writeErr := client.WriteFiles(context.Background(), &proto.BatchWriteRequest{Entries: entries[start:end]})
+			rpcCtx, cancelRPC := context.WithTimeout(ctx, storageWriteTimeout)
+			response, writeErr := client.WriteFiles(rpcCtx, &proto.BatchWriteRequest{Entries: entries[start:end]})
+			cancelRPC()
 			if writeErr != nil {
 				closeClient()
 				return written, fmt.Errorf("batch write to %s: %w", storageAddr, writeErr)
@@ -177,13 +190,20 @@ func (ns *NetworkVideoContentService) WriteBatch(files []ContentFile) (int, erro
 }
 
 func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.AddNodeRequest) (*proto.AddNodeResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, migrationTimeout)
+	defer cancel()
 	operationStart := time.Now()
 	defer func() {
 		log.Printf("AddNode total time: %.3f ms", durationMilliseconds(time.Since(operationStart)))
 	}()
 
-	ns.membershipMu.Lock()
-	defer ns.membershipMu.Unlock()
+	// Serialize membership changes while allowing queued requests to expire.
+	select {
+	case ns.membershipSlot <- struct{}{}:
+		defer func() { <-ns.membershipSlot }()
+	case <-ctx.Done():
+		return &proto.AddNodeResponse{}, ctx.Err()
+	}
 
 	if req.NodeAddress == "" {
 		return &proto.AddNodeResponse{}, errors.New("storage node address must not be empty")
@@ -245,7 +265,9 @@ func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.Ad
 	defer closeSource()
 
 	start = time.Now()
-	listResponse, err := srcClient.ListFiles(ctx, &proto.BatchReadRequest{})
+	rpcCtx, cancelRPC := context.WithTimeout(ctx, migrationRPCTimeout)
+	listResponse, err := srcClient.ListFiles(rpcCtx, &proto.BatchReadRequest{})
+	cancelRPC()
 	if err != nil {
 		return &proto.AddNodeResponse{MigratedFileCount: 0}, fmt.Errorf("list files on source node %s: %w", peerAddr, err)
 	}
@@ -306,13 +328,20 @@ func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.Ad
 }
 
 func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto.RemoveNodeRequest) (*proto.RemoveNodeResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, migrationTimeout)
+	defer cancel()
 	operationStart := time.Now()
 	defer func() {
 		log.Printf("RemoveNode total time: %.3f ms", durationMilliseconds(time.Since(operationStart)))
 	}()
 
-	ns.membershipMu.Lock()
-	defer ns.membershipMu.Unlock()
+	// Serialize membership changes while allowing queued requests to expire.
+	select {
+	case ns.membershipSlot <- struct{}{}:
+		defer func() { <-ns.membershipSlot }()
+	case <-ctx.Done():
+		return &proto.RemoveNodeResponse{}, ctx.Err()
+	}
 
 	ns.mu.RLock()
 	currentIDs := append([]uint64(nil), ns.storageIds...)
@@ -355,7 +384,9 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 	defer closeDestination()
 
 	start = time.Now()
-	response, err := srcClient.ListFiles(ctx, &proto.BatchReadRequest{})
+	rpcCtx, cancelRPC := context.WithTimeout(ctx, migrationRPCTimeout)
+	response, err := srcClient.ListFiles(rpcCtx, &proto.BatchReadRequest{})
+	cancelRPC()
 	if err != nil {
 		log.Printf("ListFiles RPC failed: %v\n", err)
 		return &proto.RemoveNodeResponse{MigratedFileCount: 0}, err
@@ -444,7 +475,9 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 				}
 
 				readStart := time.Now()
-				readResponse, err := source.ReadFiles(ctx, &proto.BatchReadRequest{Requests: batch.requests})
+				rpcCtx, cancelRPC := context.WithTimeout(ctx, migrationRPCTimeout)
+				readResponse, err := source.ReadFiles(rpcCtx, &proto.BatchReadRequest{Requests: batch.requests})
+				cancelRPC()
 				readTime := time.Since(readStart)
 
 				if err != nil {
@@ -464,7 +497,9 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 				}
 
 				writeStart := time.Now()
-				writeResponse, err := destination.WriteFiles(ctx, &proto.BatchWriteRequest{Entries: readResponse.Entries})
+				rpcCtx, cancelRPC = context.WithTimeout(ctx, migrationRPCTimeout)
+				writeResponse, err := destination.WriteFiles(rpcCtx, &proto.BatchWriteRequest{Entries: readResponse.Entries})
+				cancelRPC()
 				writeTime := time.Since(writeStart)
 
 				if err != nil {
@@ -552,6 +587,11 @@ func cloneStorageServers(source map[uint64]string) map[uint64]string {
 }
 
 func (ns *NetworkVideoContentService) dialNode(ctx context.Context, address string) (storageRPCClient, func() error, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, storageDialTimeout)
+	defer cancel()
+	if err := dialCtx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if ns.dialStorageNode != nil {
 		return ns.dialStorageNode(address)
 	}
@@ -569,9 +609,9 @@ func (ns *NetworkVideoContentService) dialNode(ctx context.Context, address stri
 	}
 	conn.Connect()
 	for state := conn.GetState(); state != connectivity.Ready; state = conn.GetState() {
-		if !conn.WaitForStateChange(ctx, state) {
+		if !conn.WaitForStateChange(dialCtx, state) {
 			conn.Close()
-			return nil, nil, ctx.Err()
+			return nil, nil, dialCtx.Err()
 		}
 	}
 	return proto.NewVideoContentStorageServiceClient(conn), conn.Close, nil

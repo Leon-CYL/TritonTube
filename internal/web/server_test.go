@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,16 +15,16 @@ type recordingContentService struct {
 	batchSizes []int
 }
 
-func (service *recordingContentService) Read(string, string) ([]byte, error) {
+func (service *recordingContentService) Read(context.Context, string, string) ([]byte, error) {
 	return nil, nil
 }
 
-func (service *recordingContentService) Write(videoID, filename string, data []byte) error {
-	_, err := service.WriteBatch([]ContentFile{{VideoID: videoID, Filename: filename, Data: data}})
+func (service *recordingContentService) Write(ctx context.Context, videoID, filename string, data []byte) error {
+	_, err := service.WriteBatch(ctx, []ContentFile{{VideoID: videoID, Filename: filename, Data: data}})
 	return err
 }
 
-func (service *recordingContentService) WriteBatch(files []ContentFile) (int, error) {
+func (service *recordingContentService) WriteBatch(ctx context.Context, files []ContentFile) (int, error) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	service.batchSizes = append(service.batchSizes, len(files))
@@ -49,7 +50,7 @@ func TestStoreDASHFilesUsesBoundedBatches(t *testing.T) {
 
 	content := &recordingContentService{files: make(map[string][]byte)}
 	server := &server{contentService: content}
-	written, expected, err := server.storeDASHFiles("video", dashDir, entries)
+	written, expected, err := server.storeDASHFiles(t.Context(), "video", dashDir, entries)
 	if err != nil {
 		t.Fatalf("storeDASHFiles failed: %v", err)
 	}

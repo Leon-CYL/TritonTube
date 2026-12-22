@@ -116,7 +116,7 @@ func run() error {
 			if redisAddr == "" {
 				redisAddr = "localhost:6379"
 			}
-			redisClient := redis.NewClient(&redis.Options{Addr: redisAddr})
+			redisClient := redis.NewClient(&redis.Options{Addr: redisAddr, ContextTimeoutEnabled: true, MaxRetries: -1, DialerRetries: 1})
 			defer redisClient.Close()
 
 			contentService = web.NewCachedContentService(

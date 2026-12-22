@@ -24,7 +24,7 @@ Transform TritonTube into a fault-tolerant distributed video storage and streami
 | 1.3 | Prevent partially uploaded videos from becoming visible | Critical | ⬜ |
 | 1.4 | Validate migrated file count before publishing new membership | Critical | ⬜ |
 | 1.5 | Handle migration cancellation and partial failures | Critical | ⬜ |
-| 1.6 | Add RPC deadlines and context cancellation | High | ⬜ |
+| 1.6 | Add RPC deadlines and context cancellation | High | ✅ |
 | 1.7 | Add temporary upload directory cleanup | High | ⬜ |
 | 1.8 | Limit upload size and concurrent FFmpeg processes | High | ⬜ |
 | 1.9 | Implement byte-based gRPC batch limits | High | ⬜ |

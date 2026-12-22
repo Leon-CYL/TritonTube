@@ -63,6 +63,9 @@ func atomicWriteFile(filePath string, data []byte) error {
 
 // WriteFile writes a single file to the server's storage directory.
 func (ss *StorageServer) WriteFile(ctx context.Context, req *proto.WriteRequest) (*proto.WriteResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return &proto.WriteResponse{}, err
+	}
 	filePath, err := ss.filePath(req.VideoId, req.Filename)
 	if err != nil {
 		return &proto.WriteResponse{}, err
@@ -111,6 +114,9 @@ func (ss *StorageServer) WriteFiles(ctx context.Context, req *proto.BatchWriteRe
 
 // ReadFile reads a single file from the server's storage directory.
 func (ss *StorageServer) ReadFile(ctx context.Context, req *proto.ReadRequest) (*proto.ReadResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return &proto.ReadResponse{}, err
+	}
 	filePath, err := ss.filePath(req.VideoId, req.Filename)
 	if err != nil {
 		return &proto.ReadResponse{Data: nil}, err

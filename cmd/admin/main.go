@@ -67,7 +67,9 @@ func printUsageAndExit() {
 
 func addNode(client proto.VideoContentAdminServiceClient, nodeAddr string) {
 	start := time.Now()
-	response, err := client.AddNode(context.Background(), &proto.AddNodeRequest{
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	response, err := client.AddNode(ctx, &proto.AddNodeRequest{
 		NodeAddress: nodeAddr,
 	})
 	if err != nil {
@@ -81,7 +83,9 @@ func addNode(client proto.VideoContentAdminServiceClient, nodeAddr string) {
 }
 
 func removeNode(client proto.VideoContentAdminServiceClient, nodeAddr string) {
-	response, err := client.RemoveNode(context.Background(), &proto.RemoveNodeRequest{
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	response, err := client.RemoveNode(ctx, &proto.RemoveNodeRequest{
 		NodeAddress: nodeAddr,
 	})
 	if err != nil {
@@ -93,7 +97,9 @@ func removeNode(client proto.VideoContentAdminServiceClient, nodeAddr string) {
 }
 
 func listNodes(client proto.VideoContentAdminServiceClient) {
-	response, err := client.ListNodes(context.Background(), &proto.ListNodesRequest{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	response, err := client.ListNodes(ctx, &proto.ListNodesRequest{})
 	if err != nil {
 		log.Fatalf("ListNodes RPC failed: %v", err)
 	}
