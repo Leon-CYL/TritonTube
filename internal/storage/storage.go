@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 	"tritontube/internal/proto"
@@ -29,6 +30,37 @@ func NewStorageServer(base string) *StorageServer {
 	}
 }
 
+// Helper function that create a tmp file, write data to tmp file, sync tmp file, rename file to filePath and delete tmp
+func atomicWriteFile(filePath string, data []byte) error {
+	dir := filepath.Dir(filePath)
+
+	tmp, err := os.CreateTemp(dir, ".tritontube-tmp-*")
+	if err != nil {
+		return err
+	}
+
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+
+	if err := tmp.Chmod(0644); err != nil {
+		return err
+	}
+
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	return os.Rename(tmp.Name(), filePath)
+}
+
 // WriteFile writes a single file to the server's storage directory.
 func (ss *StorageServer) WriteFile(ctx context.Context, req *proto.WriteRequest) (*proto.WriteResponse, error) {
 	filePath, err := ss.filePath(req.VideoId, req.Filename)
@@ -41,7 +73,7 @@ func (ss *StorageServer) WriteFile(ctx context.Context, req *proto.WriteRequest)
 		return &proto.WriteResponse{}, err
 	}
 
-	if err := os.WriteFile(filePath, req.Data, 0644); err != nil {
+	if err := atomicWriteFile(filePath, req.Data); err != nil {
 		log.Printf("Storage: Write file failed: %v\n", err)
 		return &proto.WriteResponse{}, err
 	}
@@ -67,7 +99,7 @@ func (ss *StorageServer) WriteFiles(ctx context.Context, req *proto.BatchWriteRe
 			return &proto.BatchWriteResponse{Cnt: count}, err
 		}
 
-		if err := os.WriteFile(filePath, entry.Data, 0644); err != nil {
+		if err := atomicWriteFile(filePath, entry.Data); err != nil {
 			log.Printf("Storage: Write file failed: %v\n", err)
 			return &proto.BatchWriteResponse{Cnt: count}, err
 		}
@@ -90,6 +122,7 @@ func (ss *StorageServer) ReadFile(ctx context.Context, req *proto.ReadRequest) (
 		log.Printf("Storage: Read file failed: %v\n", err)
 		return &proto.ReadResponse{Data: nil}, err
 	}
+
 	fileReadTime := time.Since(start)
 	if os.Getenv("QUIET_CONTENT_READ_LOGS") != "true" {
 		log.Printf("Filesystem read time: %.3f ms", float64(fileReadTime)/float64(time.Millisecond))
@@ -106,14 +139,17 @@ func (ss *StorageServer) ReadFiles(ctx context.Context, req *proto.BatchReadRequ
 			if err := ctx.Err(); err != nil {
 				return &proto.BatchReadResponse{Entries: entries}, err
 			}
+
 			filePath, err := ss.filePath(request.VideoId, request.Filename)
 			if err != nil {
 				return &proto.BatchReadResponse{Entries: entries}, err
 			}
+
 			data, err := os.ReadFile(filePath)
 			if err != nil {
 				return &proto.BatchReadResponse{Entries: entries}, fmt.Errorf("read %q: %w", filePath, err)
 			}
+
 			entries = append(entries, &proto.FileEntry{
 				VideoId: request.VideoId, Filename: request.Filename, Data: data,
 			})
@@ -127,10 +163,16 @@ func (ss *StorageServer) ReadFiles(ctx context.Context, req *proto.BatchReadRequ
 		if walkErr != nil {
 			return walkErr
 		}
+
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+
 		if entry.IsDir() {
+			return nil
+		}
+
+		if strings.HasPrefix(entry.Name(), ".tritontube-tmp-") {
 			return nil
 		}
 
@@ -138,6 +180,7 @@ func (ss *StorageServer) ReadFiles(ctx context.Context, req *proto.BatchReadRequ
 		if err != nil {
 			return err
 		}
+
 		parts := splitStoredPath(relativePath)
 		if len(parts) != 2 {
 			log.Printf("Storage: Skipping file outside a video directory: %s\n", path)
@@ -174,10 +217,16 @@ func (ss *StorageServer) ListFiles(ctx context.Context, req *proto.BatchReadRequ
 		if walkErr != nil {
 			return walkErr
 		}
+
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+
 		if entry.IsDir() {
+			return nil
+		}
+
+		if strings.HasPrefix(entry.Name(), ".tritontube-tmp-") {
 			return nil
 		}
 
@@ -185,6 +234,7 @@ func (ss *StorageServer) ListFiles(ctx context.Context, req *proto.BatchReadRequ
 		if err != nil {
 			return err
 		}
+
 		parts := splitStoredPath(relativePath)
 		if len(parts) != 2 {
 			log.Printf("Storage: Skipping file outside a video directory: %s\n", path)
@@ -197,6 +247,7 @@ func (ss *StorageServer) ListFiles(ctx context.Context, req *proto.BatchReadRequ
 		})
 		return nil
 	})
+
 	if err != nil {
 		return &proto.BatchReadResponse{Entries: entries}, err
 	}
