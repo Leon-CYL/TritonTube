@@ -274,6 +274,12 @@ func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.Ad
 		return &proto.AddNodeResponse{MigratedFileCount: int32(written)}, err
 	}
 
+	if written != len(filesToMigrate) {
+		return &proto.AddNodeResponse{
+			MigratedFileCount: int32(written),
+		}, fmt.Errorf("incomplete migration: wrote %d of %d files", written, len(filesToMigrate))
+	}
+
 	end := time.Since(start)
 
 	ns.mu.Lock()
@@ -353,10 +359,18 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 
 	start = time.Now()
 	written, readTime, writeTime, err := migrateFilesBatch(ctx, srcClient, dstClient, response.Entries)
+
 	log.Printf("RemoveNode batch ReadFiles time: %.3f ms", durationMilliseconds(readTime))
 	log.Printf("RemoveNode batch WriteFiles time: %.3f ms", durationMilliseconds(writeTime))
+
 	if err != nil {
 		return &proto.RemoveNodeResponse{MigratedFileCount: int32(written)}, err
+	}
+
+	if written != len(response.Entries) {
+		return &proto.RemoveNodeResponse{
+			MigratedFileCount: int32(written),
+		}, fmt.Errorf("incomplete migration: wrote %d of %d files", written, len(response.Entries))
 	}
 	end := time.Since(start)
 
@@ -376,12 +390,7 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 	return &proto.RemoveNodeResponse{MigratedFileCount: int32(len(response.Entries))}, nil
 }
 
-func migrateFilesBatch(
-	ctx context.Context,
-	source storageRPCClient,
-	destination storageRPCClient,
-	entries []*proto.FileEntry,
-) (int, time.Duration, time.Duration, error) {
+func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination storageRPCClient, entries []*proto.FileEntry) (int, time.Duration, time.Duration, error) {
 	type migrationBatch struct {
 		start    int
 		requests []*proto.ReadRequest
@@ -475,6 +484,11 @@ func migrateFilesBatch(
 			firstErr = result.err
 		}
 	}
+
+	if firstErr == nil && written != len(entries) {
+		firstErr = fmt.Errorf("incomplete migration: wrote %d of %d files", written,len(entries))
+	}
+
 	return written, totalReadTime, totalWriteTime, firstErr
 }
 
