@@ -151,7 +151,42 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	totalCheckTime := time.Since(start)
 	log.Printf("Metadata duplicate check time: %.3f ms", durationMilliseconds(totalCheckTime))
 
-	uploadDir := filepath.Join(os.TempDir(), "videos")
+	completed := false
+
+	defer func() {
+		if completed {
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			5*time.Second,
+		)
+		defer cancel()
+
+		if err := s.metadataService.FailUpload(
+			ctx,
+			videoId,
+			revision,
+		); err != nil {
+			log.Printf(
+				"Failed to update upload status: %v",
+				err,
+			)
+		}
+	}()
+
+	uploadDir, err := os.MkdirTemp("", "tritontube-upload-*")
+	if err != nil {
+		http.Error(
+			w,
+			"Unable to create upload directory",
+			http.StatusInternalServerError,
+		)
+		return
+	}
+
+	defer os.RemoveAll(uploadDir)
 
 	if err := os.MkdirAll(uploadDir, os.ModePerm); err != nil {
 		http.Error(w, "Unable to create upload directory", http.StatusInternalServerError)
@@ -257,6 +292,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	totalMetadataTime := time.Since(start)
 	log.Printf("Metadata create time: %.3f ms", durationMilliseconds(totalMetadataTime))
+	completed = true
 
 	log.Printf("File successfully uploaded: %s\n", header.Filename)
 	log.Printf("DASH content generated at: %s\n", manifestPath)
@@ -342,13 +378,23 @@ func (s *server) storeDASHFiles(videoID, dashDir string, entries []os.DirEntry) 
 	return writtenCount, expectedCount, firstErr
 }
 
+func isVideoReady(metadata *VideoMetadata) bool {
+	return metadata != nil && (metadata.Status == VideoReady || metadata.Status == "")
+}
+
 func (s *server) handleVideo(w http.ResponseWriter, r *http.Request) {
 	videoId := r.URL.Path[len("/videos/"):]
 	log.Println("Video ID:", videoId)
 
 	metadata, err := s.metadataService.Read(videoId)
-	if err != nil || metadata == nil {
-		http.Error(w, "Video not found: "+videoId, http.StatusNotFound)
+
+	if err != nil {
+		http.Error(w, "Metadata service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	if !isVideoReady(metadata) {
+		http.NotFound(w, r)
 		return
 	}
 
@@ -401,6 +447,18 @@ func (s *server) handleVideoContent(w http.ResponseWriter, r *http.Request) {
 	filename = parts[1]
 	if contentReadLoggingEnabled() {
 		log.Println("Video ID:", videoId, "Filename:", filename)
+	}
+
+	metadata, err := s.metadataService.Read(videoId)
+
+	if err != nil {
+		http.Error(w, "Metadata service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	if !isVideoReady(metadata) {
+		http.NotFound(w, r)
+		return
 	}
 
 	content, err := s.contentService.Read(videoId, filename)
