@@ -152,7 +152,11 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	videoId = strings.TrimSuffix(header.Filename, filepath.Ext(header.Filename))
 
-	// Check upload video existance
+	if videoId == "" || videoId == "." || videoId == ".." || strings.ContainsAny(videoId, `/\`) {
+		http.Error(w, "Invalid video ID", http.StatusBadRequest)
+		return
+	}
+
 	start := time.Now()
 	revision, err := s.metadataService.BeginUpload(r.Context(), videoId)
 
@@ -210,12 +214,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	if err := os.MkdirAll(uploadDir, os.ModePerm); err != nil {
-		http.Error(w, "Unable to create upload directory", http.StatusInternalServerError)
-		return
-	}
-
-	videoPath := filepath.Join(uploadDir, header.Filename)
+	videoPath := filepath.Join(uploadDir, videoId+".mp4")
 	dest, err := os.Create(videoPath)
 	if err != nil {
 		http.Error(w, "Unable to save file", http.StatusInternalServerError)
@@ -237,7 +236,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dashDir := filepath.Join(uploadDir, videoId)
+	dashDir := filepath.Join(uploadDir, "dash")
 
 	if err := os.MkdirAll(dashDir, os.ModePerm); err != nil {
 		http.Error(w, "Unable to create DASH directory", http.StatusInternalServerError)

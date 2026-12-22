@@ -19,13 +19,13 @@ Transform TritonTube into a fault-tolerant distributed video storage and streami
 
 | ID | Task | Severity | Status |
 |---|---|---|---|
-| 1.1 | Fix duplicate upload race using etcd transactions | Critical | ⬜ |
-| 1.2 | Implement atomic filesystem writes using temporary files and rename | Critical | ⬜ |
-| 1.3 | Prevent partially uploaded videos from becoming visible | Critical | ⬜ |
-| 1.4 | Validate migrated file count before publishing new membership | Critical | ⬜ |
-| 1.5 | Handle migration cancellation and partial failures | Critical | ⬜ |
+| 1.1 | Fix duplicate upload race using etcd transactions | Critical | ✅ |
+| 1.2 | Implement atomic filesystem writes using temporary files and rename | Critical | ✅ |
+| 1.3 | Prevent partially uploaded videos from becoming visible | Critical | ✅ |
+| 1.4 | Validate migrated file count before publishing new membership | Critical | ✅ |
+| 1.5 | Handle migration cancellation and partial failures | Critical | ✅ |
 | 1.6 | Add RPC deadlines and context cancellation | High | ✅ |
-| 1.7 | Add temporary upload directory cleanup | High | ⬜ |
+| 1.7 | Add temporary upload directory cleanup | High | ✅ |
 | 1.8 | Limit upload size and concurrent FFmpeg processes | High | ✅ |
 | 1.9 | Implement byte-based gRPC batch limits | High | ✅ |
 
@@ -86,14 +86,9 @@ Transform TritonTube into a fault-tolerant distributed video storage and streami
 
 | ID | Task | Status |
 |---|---|---|
-| 6.1 | Strengthen filename and storage path validation | ⬜ |
-| 6.2 | Enforce immutable and idempotent segment writes | ⬜ |
 | 6.3 | Clean up orphaned segments from failed uploads | ⬜ |
-| 6.4 | Limit upload worker pool memory consumption | ⬜ |
 | 6.5 | Correct HTTP and gRPC error codes | ⬜ |
-| 6.6 | Implement HTTP Range support or remove its advertised support | ⬜ |
 | 6.7 | Improve Redis cache consistency | ⬜ |
-| 6.8 | Prevent cache stampedes using singleflight | ⬜ |
 | 6.9 | Review graceful shutdown and resource cleanup | ⬜ |
 
 ## Stage 7 — CRC32C Data Integrity Verification
@@ -230,7 +225,7 @@ Transform TritonTube into a fault-tolerant distributed video storage and streami
 | Stage | Description | Status |
 |---|---|---|
 | 0 | Baseline | ✅ |
-| 1 | Critical Correctness Fixes | ⬜ |
+| 1 | Critical Correctness Fixes | ✅ |
 | 2 | Virtual-Node Consistent Hashing | ⬜ |
 | 3 | Migration Synchronization | ⬜ |
 | 4 | Persistent Cluster Membership | ⬜ |

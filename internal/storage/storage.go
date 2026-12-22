@@ -14,6 +14,8 @@ import (
 	"tritontube/internal/proto"
 )
 
+const temporaryFilePrefix = ".tritontube-tmp-"
+
 type StorageServer struct {
 	proto.UnimplementedVideoContentStorageServiceServer
 	basePath string
@@ -34,7 +36,7 @@ func NewStorageServer(base string) *StorageServer {
 func atomicWriteFile(filePath string, data []byte) error {
 	dir := filepath.Dir(filePath)
 
-	tmp, err := os.CreateTemp(dir, ".tritontube-tmp-*")
+	tmp, err := os.CreateTemp(dir, temporaryFilePrefix+"*")
 	if err != nil {
 		return err
 	}
@@ -178,7 +180,7 @@ func (ss *StorageServer) ReadFiles(ctx context.Context, req *proto.BatchReadRequ
 			return nil
 		}
 
-		if strings.HasPrefix(entry.Name(), ".tritontube-tmp-") {
+		if strings.HasPrefix(entry.Name(), temporaryFilePrefix) {
 			return nil
 		}
 
@@ -232,7 +234,7 @@ func (ss *StorageServer) ListFiles(ctx context.Context, req *proto.BatchReadRequ
 			return nil
 		}
 
-		if strings.HasPrefix(entry.Name(), ".tritontube-tmp-") {
+		if strings.HasPrefix(entry.Name(), temporaryFilePrefix) {
 			return nil
 		}
 
@@ -269,6 +271,10 @@ func (ss *StorageServer) ListFiles(ctx context.Context, req *proto.BatchReadRequ
 func (ss *StorageServer) filePath(videoID, filename string) (string, error) {
 	if videoID == "" || filename == "" {
 		return "", fmt.Errorf("video ID and filename must not be empty")
+	}
+
+	if strings.HasPrefix(filepath.Base(filename), temporaryFilePrefix) {
+		return "", errors.New("reserved filename prefix")
 	}
 
 	basePath, err := filepath.Abs(ss.basePath)
