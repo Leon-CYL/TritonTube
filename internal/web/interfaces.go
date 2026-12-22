@@ -1,16 +1,29 @@
 package web
 
-import "time"
+import (
+	"time"
+	"context"
+)
+
+type VideoStatus string
+
+const (
+    VideoUploading VideoStatus = "UPLOADING"
+    VideoReady     VideoStatus = "READY"
+    VideoFailed    VideoStatus = "FAILED"
+)
 
 type VideoMetadata struct {
-	Id         string    `json:"video_id"`
-	UploadedAt time.Time `json:"uploaded_at"`
+    Id         string      `json:"video_id"`
+    UploadedAt time.Time   `json:"uploaded_at"`
+    Status     VideoStatus `json:"status"`
 }
 
 type VideoMetadataService interface {
 	Read(id string) (*VideoMetadata, error)
 	List() ([]VideoMetadata, error)
-	Create(videoId string, uploadedAt time.Time) error
+	BeginUpload(ctx context.Context, videoID string) (int64, error)
+	CompleteUpload(ctx context.Context, videoID string, revision int64,) error
 }
 
 type ContentFile struct {

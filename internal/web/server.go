@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -126,14 +127,25 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	videoId = strings.TrimSuffix(header.Filename, filepath.Ext(header.Filename))
 
+	// Check upload video existance
 	start := time.Now()
-	existingVideo, err := s.metadataService.Read(videoId)
-	if err != nil {
-		http.Error(w, "Error checking video ID availability", http.StatusInternalServerError)
+	revision, err := s.metadataService.BeginUpload(r.Context(), videoId)
+
+	if errors.Is(err, ErrVideoExists) {
+		http.Error(
+			w,
+			"Video ID already exists",
+			http.StatusConflict,
+		)
 		return
 	}
-	if existingVideo != nil {
-		http.Error(w, "Video ID already exists: "+videoId, http.StatusConflict)
+
+	if err != nil {
+		http.Error(
+			w,
+			"Failed to reserve video ID",
+			http.StatusInternalServerError,
+		)
 		return
 	}
 	totalCheckTime := time.Since(start)
@@ -236,8 +248,9 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		durationMilliseconds(totalWriteTime),
 	)
 
+	// Create video metadata
 	start = time.Now()
-	err = s.metadataService.Create(videoId, time.Now())
+	err = s.metadataService.CompleteUpload(r.Context(), videoId, revision)
 	if err != nil {
 		http.Error(w, "Error saving metadata: "+err.Error(), http.StatusInternalServerError)
 		return

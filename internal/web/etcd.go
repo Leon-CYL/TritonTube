@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+	"errors"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -12,6 +13,8 @@ import (
 type EtcdVideoMetadataService struct {
 	etcdClient *clientv3.Client
 }
+
+var ErrVideoExists = errors.New("video ID already exists")
 
 var _ VideoMetadataService = (*EtcdVideoMetadataService)(nil)
 
@@ -56,23 +59,75 @@ func (es *EtcdVideoMetadataService) Read(videoId string) (*VideoMetadata, error)
 	return &metadata, nil
 }
 
-func (es *EtcdVideoMetadataService) Create(videoId string, uploadedAt time.Time) error {
-	metadata := VideoMetadata{
-		Id:         videoId,
-		UploadedAt: uploadedAt,
-	}
-	value, err := json.Marshal(metadata)
-	if err != nil {
-		return fmt.Errorf("failed to marshal metadata: %w", err)
-	}
+func (es *EtcdVideoMetadataService) BeginUpload(ctx context.Context, videoID string) (int64, error) {
 
-	_, err = es.etcdClient.Put(context.Background(), videoId, string(value))
-	if err != nil {
-		fmt.Printf("Create Error: %v\n", err)
-		return err
-	}
+    metadata := VideoMetadata{
+        Id:     videoID,
+        Status: VideoUploading,
+    }
 
-	return nil
+    value, err := json.Marshal(metadata)
+    if err != nil {
+        return 0, err
+    }
+
+    response, err := es.etcdClient.Txn(ctx).
+        If(
+            clientv3.Compare(
+                clientv3.Version(videoID), "=", 0,
+            ),
+        ).
+        Then(
+            clientv3.OpPut(videoID, string(value)),
+        ).
+        Commit()
+
+    if err != nil {
+        return 0, err
+    }
+
+    if !response.Succeeded {
+        return 0, ErrVideoExists
+    }
+
+    return response.Header.Revision, nil
+}
+
+func (es *EtcdVideoMetadataService) CompleteUpload(ctx context.Context, videoID string, revision int64) error {
+
+    metadata := VideoMetadata{
+        Id:         videoID,
+        UploadedAt: time.Now(),
+        Status:     VideoReady,
+    }
+
+    value, err := json.Marshal(metadata)
+    if err != nil {
+        return err
+    }
+
+    response, err := es.etcdClient.Txn(ctx).
+        If(
+            clientv3.Compare(
+                clientv3.ModRevision(videoID),
+                "=",
+                revision,
+            ),
+        ).
+        Then(
+            clientv3.OpPut(videoID, string(value)),
+        ).
+        Commit()
+
+    if err != nil {
+        return err
+    }
+
+    if !response.Succeeded {
+        return errors.New("upload reservation changed")
+    }
+
+    return nil
 }
 
 func (es *EtcdVideoMetadataService) List() ([]VideoMetadata, error) {
