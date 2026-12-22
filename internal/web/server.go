@@ -187,7 +187,11 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	defer os.RemoveAll(uploadDir)
+	defer func() {
+		if err := os.RemoveAll(uploadDir); err != nil {
+			log.Printf("Failed to remove upload directory %s: %v", uploadDir, err)
+		}
+	}()
 
 	if err := os.MkdirAll(uploadDir, os.ModePerm); err != nil {
 		http.Error(w, "Unable to create upload directory", http.StatusInternalServerError)
@@ -210,6 +214,11 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	totalCopyTime := time.Since(start)
 	log.Printf("MP4 file copy time: %.3f ms", durationMilliseconds(totalCopyTime))
+
+	if err := dest.Close(); err != nil {
+		http.Error(w, "Error closing uploaded file", http.StatusInternalServerError)
+		return
+	}
 
 	dashDir := filepath.Join(uploadDir, videoId)
 
