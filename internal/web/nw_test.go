@@ -860,3 +860,49 @@ func TestConcurrentMembershipReadsAndChanges(t *testing.T) {
 		t.Fatalf("ListNodes returned %d nodes, want %d", len(response.Nodes), wantNodes)
 	}
 }
+
+type cancelOnReadClient struct {
+	*fakeStorageRPCClient
+	cancel context.CancelFunc
+}
+
+func (c cancelOnReadClient) ReadFiles(ctx context.Context, req *proto.BatchReadRequest, opts ...grpc.CallOption) (*proto.BatchReadResponse, error) {
+	response, err := c.fakeStorageRPCClient.ReadFiles(ctx, req, opts...)
+	c.cancel()
+	return response, err
+}
+
+func TestMigrationCancellationErrorPriority(t *testing.T) {
+	entries := []*proto.FileEntry{{VideoId: "video", Filename: "manifest.mpd"}}
+	for _, readErr := range []error{nil, errors.New("read failed")} {
+		ctx, cancel := context.WithCancel(t.Context())
+		source := cancelOnReadClient{&fakeStorageRPCClient{readResponse: &proto.BatchReadResponse{Entries: entries}, readErr: readErr}, cancel}
+		dest := &fakeStorageRPCClient{}
+		written, _, _, err := migrateFilesBatch(ctx, source, dest, entries)
+		cancel()
+		want := readErr
+		if want == nil {
+			want = context.Canceled
+		}
+		if !errors.Is(err, want) || written != 0 || len(dest.writeRequests) != 0 {
+			t.Fatalf("read error %v: got %v, %d files, %d writes, want %v and no writes", readErr, err, written, len(dest.writeRequests), want)
+		}
+	}
+}
+
+func TestAddFirstNodeCanceledDuringDial(t *testing.T) {
+	service := NewNetworkVideoContentService(nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	service.dialStorageNode = func(string) (storageRPCClient, func() error, error) {
+		cancel()
+		return &fakeStorageRPCClient{}, func() error { return nil }, nil
+	}
+	resp, err := service.AddNode(ctx, &proto.AddNodeRequest{NodeAddress: testStorageNodes[0]})
+	if !errors.Is(err, context.Canceled) || resp == nil || resp.MigratedFileCount != 0 {
+		t.Fatalf("AddNode returned %v, %v, want zero migrated files and cancellation", resp, err)
+	}
+	if len(service.storageIds) != 0 || len(service.storageServers) != 0 {
+		t.Fatal("canceled first node was published")
+	}
+}

@@ -227,6 +227,11 @@ func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.Ad
 	// The first node has no existing peer to migrate files from.
 	if peerAddr == "" {
 		ns.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			ns.mu.Unlock()
+			return &proto.AddNodeResponse{MigratedFileCount: 0}, err
+		}
+
 		ns.storageIds = proposedIDs
 		ns.storageServers = proposedServers
 		ns.mu.Unlock()
@@ -283,6 +288,11 @@ func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.Ad
 	end := time.Since(start)
 
 	ns.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		ns.mu.Unlock()
+		return &proto.AddNodeResponse{MigratedFileCount: int32(written)}, err
+	}
+
 	ns.storageIds = proposedIDs
 	ns.storageServers = proposedServers
 	ns.mu.Unlock()
@@ -383,6 +393,11 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 	}
 
 	ns.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		ns.mu.Unlock()
+		return &proto.RemoveNodeResponse{MigratedFileCount: int32(written)}, err
+	}
+
 	ns.storageIds = proposedIDs
 	ns.storageServers = proposedServers
 	ns.mu.Unlock()
@@ -400,6 +415,10 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 		readTime  time.Duration
 		writeTime time.Duration
 		err       error
+	}
+
+	if err := ctx.Err(); err != nil {
+		return 0, 0, 0, err
 	}
 
 	workerCount := configuredMigrationWorkers()
@@ -420,32 +439,44 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 		go func() {
 			defer workers.Done()
 			for batch := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+
 				readStart := time.Now()
 				readResponse, err := source.ReadFiles(ctx, &proto.BatchReadRequest{Requests: batch.requests})
 				readTime := time.Since(readStart)
+
 				if err != nil {
 					results <- migrationResult{readTime: readTime, err: fmt.Errorf("read batch starting at file %d: %w", batch.start, err)}
 					cancel()
-					continue
+					return
 				}
+
 				if readResponse == nil || len(readResponse.Entries) != len(batch.requests) {
 					results <- migrationResult{readTime: readTime, err: fmt.Errorf("read batch starting at file %d returned %d of %d files", batch.start, len(readResponse.GetEntries()), len(batch.requests))}
 					cancel()
-					continue
+					return
+				}
+
+				if ctx.Err() != nil {
+					return
 				}
 
 				writeStart := time.Now()
 				writeResponse, err := destination.WriteFiles(ctx, &proto.BatchWriteRequest{Entries: readResponse.Entries})
 				writeTime := time.Since(writeStart)
+
 				if err != nil {
 					results <- migrationResult{readTime: readTime, writeTime: writeTime, err: fmt.Errorf("write batch starting at file %d: %w", batch.start, err)}
 					cancel()
-					continue
+					return
 				}
+
 				if writeResponse == nil || writeResponse.Cnt != uint32(len(batch.requests)) {
 					results <- migrationResult{readTime: readTime, writeTime: writeTime, err: fmt.Errorf("write batch starting at file %d wrote %d of %d files", batch.start, writeResponse.GetCnt(), len(batch.requests))}
 					cancel()
-					continue
+					return
 				}
 				results <- migrationResult{written: int(writeResponse.Cnt), readTime: readTime, writeTime: writeTime}
 			}
@@ -457,9 +488,11 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 		for start := 0; start < len(entries); start += storageBatchSize {
 			end := min(start+storageBatchSize, len(entries))
 			requests := make([]*proto.ReadRequest, 0, end-start)
+
 			for _, entry := range entries[start:end] {
 				requests = append(requests, &proto.ReadRequest{VideoId: entry.VideoId, Filename: entry.Filename})
 			}
+
 			select {
 			case jobs <- migrationBatch{start: start, requests: requests}:
 			case <-ctx.Done():
@@ -485,8 +518,12 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 		}
 	}
 
+	if firstErr == nil {
+		firstErr = ctx.Err()
+	}
+
 	if firstErr == nil && written != len(entries) {
-		firstErr = fmt.Errorf("incomplete migration: wrote %d of %d files", written,len(entries))
+		firstErr = fmt.Errorf("incomplete migration: wrote %d of %d files", written, len(entries))
 	}
 
 	return written, totalReadTime, totalWriteTime, firstErr
