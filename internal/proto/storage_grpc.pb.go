@@ -34,8 +34,8 @@ type VideoContentStorageServiceClient interface {
 	WriteFiles(ctx context.Context, in *BatchWriteRequest, opts ...grpc.CallOption) (*BatchWriteResponse, error)
 	ReadFile(ctx context.Context, in *ReadRequest, opts ...grpc.CallOption) (*ReadResponse, error)
 	ReadFiles(ctx context.Context, in *BatchReadRequest, opts ...grpc.CallOption) (*BatchReadResponse, error)
-	// ListFiles returns file identifiers without loading file contents. It lets
-	// migration discover files before transferring them with single-file RPCs.
+	// ListFiles returns file identifiers and sizes without loading file contents. It lets
+	// migration discover files before transferring them in bounded batches.
 	ListFiles(ctx context.Context, in *BatchReadRequest, opts ...grpc.CallOption) (*BatchReadResponse, error)
 }
 
@@ -105,8 +105,8 @@ type VideoContentStorageServiceServer interface {
 	WriteFiles(context.Context, *BatchWriteRequest) (*BatchWriteResponse, error)
 	ReadFile(context.Context, *ReadRequest) (*ReadResponse, error)
 	ReadFiles(context.Context, *BatchReadRequest) (*BatchReadResponse, error)
-	// ListFiles returns file identifiers without loading file contents. It lets
-	// migration discover files before transferring them with single-file RPCs.
+	// ListFiles returns file identifiers and sizes without loading file contents. It lets
+	// migration discover files before transferring them in bounded batches.
 	ListFiles(context.Context, *BatchReadRequest) (*BatchReadResponse, error)
 	mustEmbedUnimplementedVideoContentStorageServiceServer()
 }

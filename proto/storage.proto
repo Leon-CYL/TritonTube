@@ -9,8 +9,8 @@ service VideoContentStorageService {
     rpc WriteFiles(BatchWriteRequest) returns (BatchWriteResponse);
     rpc ReadFile(ReadRequest) returns (ReadResponse);
     rpc ReadFiles(BatchReadRequest) returns (BatchReadResponse);
-    // ListFiles returns file identifiers without loading file contents. It lets
-    // migration discover files before transferring them with single-file RPCs.
+    // ListFiles returns file identifiers and sizes without loading file contents. It lets
+    // migration discover files before transferring them in bounded batches.
     rpc ListFiles(BatchReadRequest) returns (BatchReadResponse);
 }
 
@@ -26,6 +26,7 @@ message FileEntry {
   string videoId = 1;
   string filename = 2;
   bytes data = 3;
+  uint64 size_bytes = 4;
 }
 
 message BatchWriteRequest {

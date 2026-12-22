@@ -27,7 +27,7 @@ Transform TritonTube into a fault-tolerant distributed video storage and streami
 | 1.6 | Add RPC deadlines and context cancellation | High | ✅ |
 | 1.7 | Add temporary upload directory cleanup | High | ⬜ |
 | 1.8 | Limit upload size and concurrent FFmpeg processes | High | ✅ |
-| 1.9 | Implement byte-based gRPC batch limits | High | ⬜ |
+| 1.9 | Implement byte-based gRPC batch limits | High | ✅ |
 
 ## Stage 2 — Virtual-Node Consistent Hashing
 

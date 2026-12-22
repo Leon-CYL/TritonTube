@@ -215,7 +215,7 @@ func (ss *StorageServer) ReadFiles(ctx context.Context, req *proto.BatchReadRequ
 	return &proto.BatchReadResponse{Entries: entries}, nil
 }
 
-// ListFiles lists stored file identifiers without reading their contents.
+// ListFiles lists stored file identifiers and sizes without reading their contents.
 func (ss *StorageServer) ListFiles(ctx context.Context, req *proto.BatchReadRequest) (*proto.BatchReadResponse, error) {
 	entries := make([]*proto.FileEntry, 0)
 
@@ -247,9 +247,14 @@ func (ss *StorageServer) ListFiles(ctx context.Context, req *proto.BatchReadRequ
 			return nil
 		}
 
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
 		entries = append(entries, &proto.FileEntry{
-			VideoId:  parts[0],
-			Filename: parts[1],
+			VideoId:   parts[0],
+			Filename:  parts[1],
+			SizeBytes: uint64(info.Size()),
 		})
 		return nil
 	})

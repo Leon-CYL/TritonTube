@@ -17,6 +17,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/encoding/protowire"
+	gproto "google.golang.org/protobuf/proto"
 )
 
 const (
@@ -25,6 +27,8 @@ const (
 	storageWriteTimeout = 5 * time.Second
 	migrationRPCTimeout = 10 * time.Second
 	migrationTimeout    = 5 * time.Minute
+
+	storageBatchMaxBytes = 15 * 1024 * 1024
 )
 
 // NetworkVideoContentService implements VideoContentService using a network of nodes.
@@ -148,6 +152,55 @@ func (ns *NetworkVideoContentService) Write(ctx context.Context, videoId string,
 	return err
 }
 
+func splitStorageBatches(entries []*proto.FileEntry) ([][]*proto.FileEntry, error) {
+	return splitBatches(entries, func(entry *proto.FileEntry) (int, error) {
+		return gproto.Size(&proto.BatchWriteRequest{Entries: []*proto.FileEntry{entry}}), nil
+	})
+}
+
+func splitMigrationBatches(entries []*proto.FileEntry) ([][]*proto.FileEntry, error) {
+	return splitBatches(entries, migrationEntrySize)
+}
+
+// Each repeated message has its own tag and length prefix, so encoded sizes add.
+func splitBatches(entries []*proto.FileEntry, encodedSize func(*proto.FileEntry) (int, error)) ([][]*proto.FileEntry, error) {
+	var batches [][]*proto.FileEntry
+	start, used := 0, 0
+	for i, entry := range entries {
+		if entry == nil {
+			return nil, fmt.Errorf("missing file entry at index %d", i)
+		}
+		size, err := encodedSize(entry)
+		if err != nil {
+			return nil, err
+		}
+		if size > storageBatchMaxBytes {
+			return nil, fmt.Errorf("file %s/%s exceeds batch size limit", entry.VideoId, entry.Filename)
+		}
+		if i-start >= storageBatchSize || used+size > storageBatchMaxBytes {
+			batches = append(batches, entries[start:i:i])
+			start, used = i, 0
+		}
+		used += size
+	}
+	if start < len(entries) {
+		batches = append(batches, entries[start:])
+	}
+	return batches, nil
+}
+
+// ListFiles supplies size_bytes only. ReadFiles returns data (field 3) instead.
+func migrationEntrySize(entry *proto.FileEntry) (int, error) {
+	if entry.SizeBytes > uint64(storageBatchMaxBytes) {
+		return 0, fmt.Errorf("file %s/%s exceeds migration batch limit", entry.VideoId, entry.Filename)
+	}
+	size := gproto.Size(&proto.FileEntry{VideoId: entry.VideoId, Filename: entry.Filename})
+	if entry.SizeBytes > 0 {
+		size += protowire.SizeTag(3) + protowire.SizeBytes(int(entry.SizeBytes))
+	}
+	return protowire.SizeTag(1) + protowire.SizeBytes(size), nil
+}
+
 func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []ContentFile) (int, error) {
 	grouped := make(map[string][]*proto.FileEntry)
 	for _, file := range files {
@@ -163,22 +216,25 @@ func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []Co
 
 	written := 0
 	for storageAddr, entries := range grouped {
+		batches, err := splitStorageBatches(entries)
+		if err != nil {
+			return written, err
+		}
 		client, closeClient, err := ns.dialNode(ctx, storageAddr)
 		if err != nil {
 			return written, fmt.Errorf("connect to storage node %s: %w", storageAddr, err)
 		}
-		for start := 0; start < len(entries); start += storageBatchSize {
-			end := min(start+storageBatchSize, len(entries))
+		for _, batch := range batches {
 			rpcCtx, cancelRPC := context.WithTimeout(ctx, storageWriteTimeout)
-			response, writeErr := client.WriteFiles(rpcCtx, &proto.BatchWriteRequest{Entries: entries[start:end]})
+			response, writeErr := client.WriteFiles(rpcCtx, &proto.BatchWriteRequest{Entries: batch})
 			cancelRPC()
 			if writeErr != nil {
 				closeClient()
 				return written, fmt.Errorf("batch write to %s: %w", storageAddr, writeErr)
 			}
-			if response == nil || response.Cnt != uint32(end-start) {
+			if response == nil || response.Cnt != uint32(len(batch)) {
 				closeClient()
-				return written, fmt.Errorf("batch write to %s wrote %d of %d files", storageAddr, response.GetCnt(), end-start)
+				return written, fmt.Errorf("batch write to %s wrote %d of %d files", storageAddr, response.GetCnt(), len(batch))
 			}
 			written += int(response.Cnt)
 		}
@@ -284,10 +340,7 @@ func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.Ad
 
 		target := findStorageAddr(filePath, proposedIDs, proposedServers)
 		if target == req.NodeAddress {
-			filesToMigrate = append(filesToMigrate, &proto.FileEntry{
-				VideoId:  entry.VideoId,
-				Filename: entry.Filename,
-			})
+			filesToMigrate = append(filesToMigrate, entry)
 		}
 	}
 
@@ -453,7 +506,11 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 	}
 
 	workerCount := configuredMigrationWorkers()
-	batchCount := (len(entries) + storageBatchSize - 1) / storageBatchSize
+	batches, err := splitMigrationBatches(entries)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	batchCount := len(batches)
 	workerCount = min(workerCount, batchCount)
 	if workerCount == 0 {
 		return 0, 0, 0, nil
@@ -492,6 +549,12 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 					return
 				}
 
+				if size := gproto.Size(readResponse); size > storageBatchMaxBytes {
+					results <- migrationResult{readTime: readTime, err: fmt.Errorf("read batch starting at file %d exceeds batch size limit: %d bytes", batch.start, size)}
+					cancel()
+					return
+				}
+
 				if ctx.Err() != nil {
 					return
 				}
@@ -520,16 +583,16 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 
 	go func() {
 		defer close(jobs)
-		for start := 0; start < len(entries); start += storageBatchSize {
-			end := min(start+storageBatchSize, len(entries))
-			requests := make([]*proto.ReadRequest, 0, end-start)
-
-			for _, entry := range entries[start:end] {
+		start := 0
+		for _, batch := range batches {
+			requests := make([]*proto.ReadRequest, 0, len(batch))
+			for _, entry := range batch {
 				requests = append(requests, &proto.ReadRequest{VideoId: entry.VideoId, Filename: entry.Filename})
 			}
 
 			select {
 			case jobs <- migrationBatch{start: start, requests: requests}:
+				start += len(batch)
 			case <-ctx.Done():
 				return
 			}

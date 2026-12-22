@@ -246,6 +246,9 @@ func TestListFilesReturnsIdentifiersWithoutData(t *testing.T) {
 	if entry.VideoId != "video-a" || entry.Filename != "manifest.mpd" {
 		t.Fatalf("ListFiles returned unexpected entry: %+v", entry)
 	}
+	if entry.SizeBytes != uint64(len("manifest contents")) {
+		t.Fatalf("ListFiles reported %d bytes, want %d", entry.SizeBytes, len("manifest contents"))
+	}
 	if len(entry.Data) != 0 {
 		t.Fatalf("ListFiles returned %d data bytes, want 0", len(entry.Data))
 	}

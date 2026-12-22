@@ -122,6 +122,7 @@ type FileEntry struct {
 	VideoId       string                 `protobuf:"bytes,1,opt,name=videoId,proto3" json:"videoId,omitempty"`
 	Filename      string                 `protobuf:"bytes,2,opt,name=filename,proto3" json:"filename,omitempty"`
 	Data          []byte                 `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`
+	SizeBytes     uint64                 `protobuf:"varint,4,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -175,6 +176,13 @@ func (x *FileEntry) GetData() []byte {
 		return x.Data
 	}
 	return nil
+}
+
+func (x *FileEntry) GetSizeBytes() uint64 {
+	if x != nil {
+		return x.SizeBytes
+	}
+	return 0
 }
 
 type BatchWriteRequest struct {
@@ -461,11 +469,13 @@ const file_proto_storage_proto_rawDesc = "" +
 	"\avideoId\x18\x01 \x01(\tR\avideoId\x12\x1a\n" +
 	"\bfilename\x18\x02 \x01(\tR\bfilename\x12\x12\n" +
 	"\x04data\x18\x03 \x01(\fR\x04data\"\x0f\n" +
-	"\rWriteResponse\"U\n" +
+	"\rWriteResponse\"t\n" +
 	"\tFileEntry\x12\x18\n" +
 	"\avideoId\x18\x01 \x01(\tR\avideoId\x12\x1a\n" +
 	"\bfilename\x18\x02 \x01(\tR\bfilename\x12\x12\n" +
-	"\x04data\x18\x03 \x01(\fR\x04data\"D\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\x12\x1d\n" +
+	"\n" +
+	"size_bytes\x18\x04 \x01(\x04R\tsizeBytes\"D\n" +
 	"\x11BatchWriteRequest\x12/\n" +
 	"\aentries\x18\x01 \x03(\v2\x15.tritontube.FileEntryR\aentries\"&\n" +
 	"\x12BatchWriteResponse\x12\x10\n" +
