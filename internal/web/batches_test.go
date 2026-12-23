@@ -67,7 +67,9 @@ func TestOversizedMigrationResponseKeepsRing(t *testing.T) {
 	const destination = "b:9002"
 	s := NewNetworkVideoContentService([]string{source, destination})
 	// The file grew after discovery. Its declared size still fits.
-	entry := &proto.FileEntry{VideoId: "video", Filename: "chunk", SizeBytes: 1, Data: make([]byte, storageBatchMaxBytes)}
+	entry := migrationEntryForOwner(t, source, []string{source, destination})
+	entry.SizeBytes = 1
+	entry.Data = make([]byte, storageBatchMaxBytes)
 	dst := &fakeStorageRPCClient{}
 	configureMigrationFakes(t, s, map[string]*fakeStorageRPCClient{
 		source:      {readResponse: &proto.BatchReadResponse{Entries: []*proto.FileEntry{entry}}},
@@ -77,7 +79,7 @@ func TestOversizedMigrationResponseKeepsRing(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "exceeds batch size limit") || resp.GetMigratedFileCount() != 0 || len(dst.writeRequests) != 0 {
 		t.Fatalf("unexpected migration result: %v, %v, %d writes", resp, err, len(dst.writeRequests))
 	}
-	if len(s.storageIds) != 2 || s.storageServers[HashStringToUint64(source)] != source {
+	if _, ok := s.storageServers[source]; !ok || len(s.storageServers) != 2 || s.FindStorageAddr(entry.VideoId+"/"+entry.Filename) != source {
 		t.Fatalf("ring changed: %v", s.storageServers)
 	}
 }

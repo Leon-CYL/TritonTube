@@ -38,8 +38,8 @@ type NetworkVideoContentService struct {
 	proto.UnimplementedVideoContentAdminServiceServer
 	mu             sync.RWMutex
 	membershipSlot chan struct{}
-	storageIds     []uint64
-	storageServers map[uint64]string
+	ring           []virtualNode
+	storageServers map[string]struct{}
 	pendingWrites  map[string][]*proto.FileEntry
 
 	dialStorageNode func(string) (storageRPCClient, func() error, error)
@@ -59,22 +59,15 @@ const storageBatchSize = 4
 var _ VideoContentService = (*NetworkVideoContentService)(nil)
 
 func NewNetworkVideoContentService(storageServers []string) *NetworkVideoContentService {
+	servers := make(map[string]struct{}, len(storageServers))
 
-	storageIds := make([]uint64, 0, len(storageServers))
-	servers := make(map[uint64]string, len(storageServers))
 	for _, addr := range storageServers {
-		id := HashStringToUint64(addr)
-		storageIds = append(storageIds, id)
-		servers[id] = addr
+		servers[addr] = struct{}{}
 	}
-
-	sort.Slice(storageIds, func(i int, j int) bool {
-		return storageIds[i] < storageIds[j]
-	})
 
 	return &NetworkVideoContentService{
 		membershipSlot: make(chan struct{}, 1),
-		storageIds:     storageIds,
+		ring:           buildHashRing(servers),
 		storageServers: servers,
 		pendingWrites:  make(map[string][]*proto.FileEntry),
 	}
@@ -94,11 +87,11 @@ func HashStringToUint64(key string) uint64 {
 	return binary.BigEndian.Uint64(sum[:8])
 }
 
-func (ns *NetworkVideoContentService) FindStorageAddr(str string) string {
+func (ns *NetworkVideoContentService) FindStorageAddr(key string) string {
 	ns.mu.RLock()
 	defer ns.mu.RUnlock()
 
-	return findStorageAddr(str, ns.storageIds, ns.storageServers)
+	return findVirtualStorageAddr(key, ns.ring)
 }
 
 func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, filename string) ([]byte, error) {
@@ -264,7 +257,7 @@ func (ns *NetworkVideoContentService) DeleteVideo(ctx context.Context, videoID s
 
 	addresses := make([]string, 0, len(ns.storageServers))
 
-	for _, addr := range ns.storageServers {
+	for addr := range ns.storageServers {
 		addresses = append(addresses, addr)
 	}
 
@@ -316,259 +309,91 @@ func adminError(err error) error {
 	return status.Error(codes.Internal, "admin operation failed")
 }
 
-func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.AddNodeRequest) (resp *proto.AddNodeResponse, rpcErr error) {
-	defer func() { rpcErr = adminError(rpcErr) }()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, migrationTimeout)
-	defer cancel()
-	operationStart := time.Now()
-	defer func() {
-		log.Printf("AddNode total time: %.3f ms", durationMilliseconds(time.Since(operationStart)))
-	}()
-
-	// Serialize membership changes while allowing queued requests to expire.
-	select {
-	case ns.membershipSlot <- struct{}{}:
-		defer func() { <-ns.membershipSlot }()
-	case <-ctx.Done():
-		return &proto.AddNodeResponse{}, ctx.Err()
-	}
-
-	if req.GetNodeAddress() == "" {
-		return nil, status.Error(codes.InvalidArgument, "storage node address must not be empty")
-	}
-
-	newNodeId := HashStringToUint64(req.NodeAddress)
-	ns.mu.RLock()
-	_, exists := ns.storageServers[newNodeId]
-	currentIDs := append([]uint64(nil), ns.storageIds...)
-	currentServers := cloneStorageServers(ns.storageServers)
-	ns.mu.RUnlock()
-
-	if exists {
-		return nil, status.Errorf(codes.AlreadyExists, "storage node %s already exists", req.NodeAddress)
-	}
-
-	start := time.Now()
-	peerAddr := findStorageAddr(req.NodeAddress, currentIDs, currentServers)
-	peerTime := time.Since(start)
-	log.Printf("Peer look up time: %.3f ms\n", durationMilliseconds(peerTime))
-
-	proposedIDs := append([]uint64(nil), currentIDs...)
-	proposedIDs = append(proposedIDs, newNodeId)
-	sort.Slice(proposedIDs, func(i, j int) bool { return proposedIDs[i] < proposedIDs[j] })
-
-	proposedServers := cloneStorageServers(currentServers)
-	proposedServers[newNodeId] = req.NodeAddress
-
-	// Storage processes are managed outside the web service. Verify that the
-	// destination is already running before changing membership.
-	destClient, closeDestination, err := ns.dialNode(ctx, req.NodeAddress)
-	if err != nil {
-		return &proto.AddNodeResponse{MigratedFileCount: 0}, fmt.Errorf(
-			"connect to destination node %s: %w",
-			req.NodeAddress,
-			err,
-		)
-	}
-	defer closeDestination()
-
-	// The first node has no existing peer to migrate files from.
-	if peerAddr == "" {
-		ns.mu.Lock()
-		if err := ctx.Err(); err != nil {
-			ns.mu.Unlock()
-			return &proto.AddNodeResponse{MigratedFileCount: 0}, err
-		}
-
-		ns.storageIds = proposedIDs
-		ns.storageServers = proposedServers
-		ns.mu.Unlock()
-		return &proto.AddNodeResponse{MigratedFileCount: 0}, nil
-	}
-
-	srcClient, closeSource, err := ns.dialNode(ctx, peerAddr)
-	if err != nil {
-		return &proto.AddNodeResponse{MigratedFileCount: 0}, fmt.Errorf("connect to source node %s: %w", peerAddr, err)
-	}
-	defer closeSource()
-
-	start = time.Now()
-	rpcCtx, cancelRPC := context.WithTimeout(ctx, migrationRPCTimeout)
-	listResponse, err := srcClient.ListFiles(rpcCtx, &proto.BatchReadRequest{})
-	cancelRPC()
-	if err != nil {
-		return &proto.AddNodeResponse{MigratedFileCount: 0}, fmt.Errorf("list files on source node %s: %w", peerAddr, err)
-	}
-	if listResponse == nil {
-		return &proto.AddNodeResponse{MigratedFileCount: 0}, fmt.Errorf("source node %s returned an empty response", peerAddr)
-	}
-	listFilesTime := time.Since(start)
-	log.Printf("AddNode ListFiles time: %.3f ms", durationMilliseconds(listFilesTime))
-	log.Printf("Number of files in Node %v: %v\n", peerAddr, len(listResponse.Entries))
-
-	filesToMigrate := make([]*proto.FileEntry, 0)
-	for _, entry := range listResponse.Entries {
-		filePath := entry.VideoId + "/" + entry.Filename
-
-		target := findStorageAddr(filePath, proposedIDs, proposedServers)
-		if target == req.NodeAddress {
-			filesToMigrate = append(filesToMigrate, entry)
-		}
-	}
-
-	count := len(filesToMigrate)
-	start = time.Now()
-
-	written, readTime, writeTime, err := migrateFilesBatch(ctx, srcClient, destClient, filesToMigrate)
-	log.Printf("AddNode batch ReadFiles time: %.3f ms", durationMilliseconds(readTime))
-	log.Printf("AddNode batch WriteFiles time: %.3f ms", durationMilliseconds(writeTime))
-	if err != nil {
-		return &proto.AddNodeResponse{MigratedFileCount: int32(written)}, err
-	}
-
-	if written != len(filesToMigrate) {
-		return &proto.AddNodeResponse{
-			MigratedFileCount: int32(written),
-		}, fmt.Errorf("incomplete migration: wrote %d of %d files", written, len(filesToMigrate))
-	}
-
-	end := time.Since(start)
-
-	ns.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		ns.mu.Unlock()
-		return &proto.AddNodeResponse{MigratedFileCount: int32(written)}, err
-	}
-
-	ns.storageIds = proposedIDs
-	ns.storageServers = proposedServers
-	ns.mu.Unlock()
-	log.Printf("Added %d files to Node %s\n", count, req.NodeAddress)
-	log.Printf("AddNode: Time taken to migrate files: %.3f ms", durationMilliseconds(end))
-	if count > 0 {
-		log.Printf("AddNode: Average time per file: %.3f ms", durationMilliseconds(end)/float64(count))
-	}
-
-	return &proto.AddNodeResponse{MigratedFileCount: int32(count)}, nil
+func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.AddNodeRequest) (*proto.AddNodeResponse, error) {
+	count, err := ns.changeMembership(ctx, req.GetNodeAddress(), true)
+	return &proto.AddNodeResponse{MigratedFileCount: int32(count)}, adminError(err)
 }
 
-func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto.RemoveNodeRequest) (resp *proto.RemoveNodeResponse, rpcErr error) {
-	defer func() { rpcErr = adminError(rpcErr) }()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto.RemoveNodeRequest) (*proto.RemoveNodeResponse, error) {
+	count, err := ns.changeMembership(ctx, req.GetNodeAddress(), false)
+	return &proto.RemoveNodeResponse{MigratedFileCount: int32(count)}, adminError(err)
+}
+
+func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr string, adding bool) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, migrationTimeout)
 	defer cancel()
-	operationStart := time.Now()
-	defer func() {
-		log.Printf("RemoveNode total time: %.3f ms", durationMilliseconds(time.Since(operationStart)))
-	}()
-
-	// Serialize membership changes while allowing queued requests to expire.
+	operation := "RemoveNode"
+	if adding {
+		operation = "AddNode"
+	}
+	start := time.Now()
+	defer func() { log.Printf("%s total time: %.3f ms", operation, durationMilliseconds(time.Since(start))) }()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if addr == "" {
+		return 0, status.Error(codes.InvalidArgument, "storage address must not be empty")
+	}
 	select {
 	case ns.membershipSlot <- struct{}{}:
 		defer func() { <-ns.membershipSlot }()
 	case <-ctx.Done():
-		return &proto.RemoveNodeResponse{}, ctx.Err()
+		return 0, ctx.Err()
 	}
 
-	if req.GetNodeAddress() == "" {
-		return nil, status.Error(codes.InvalidArgument, "storage node address must not be empty")
-	}
-
+	// Published rings and membership maps are immutable.
 	ns.mu.RLock()
-	currentIDs := append([]uint64(nil), ns.storageIds...)
-	currentServers := cloneStorageServers(ns.storageServers)
+	currentRing, currentServers := ns.ring, ns.storageServers
 	ns.mu.RUnlock()
-
-	removeNodeId := HashStringToUint64(req.NodeAddress)
-	if _, exists := currentServers[removeNodeId]; !exists {
-		return nil, status.Errorf(codes.NotFound, "storage node %s does not exist", req.NodeAddress)
-	}
-	if len(currentIDs) <= 1 {
-		return nil, status.Error(codes.FailedPrecondition, "cannot remove the last storage node")
-	}
-
-	proposedIDs := make([]uint64, 0, len(currentIDs)-1)
-	for _, id := range currentIDs {
-		if id != removeNodeId {
-			proposedIDs = append(proposedIDs, id)
-		}
-	}
+	_, exists := currentServers[addr]
 	proposedServers := cloneStorageServers(currentServers)
-	delete(proposedServers, removeNodeId)
-
-	start := time.Now()
-	peerAddr := findStorageAddr(req.NodeAddress, proposedIDs, proposedServers)
-	peerTime := time.Since(start)
-	log.Printf("Peer look up time: %.3f ms\n", durationMilliseconds(peerTime))
-
-	srcClient, closeSource, err := ns.dialNode(ctx, req.NodeAddress)
-	if err != nil {
-		return &proto.RemoveNodeResponse{MigratedFileCount: 0}, err
-	}
-	defer closeSource()
-
-	dstClient, closeDestination, err := ns.dialNode(ctx, peerAddr)
-	if err != nil {
-		return &proto.RemoveNodeResponse{MigratedFileCount: 0}, err
-	}
-	defer closeDestination()
-
-	start = time.Now()
-	rpcCtx, cancelRPC := context.WithTimeout(ctx, migrationRPCTimeout)
-	response, err := srcClient.ListFiles(rpcCtx, &proto.BatchReadRequest{})
-	cancelRPC()
-	if err != nil {
-		log.Printf("ListFiles RPC failed: %v\n", err)
-		return &proto.RemoveNodeResponse{MigratedFileCount: 0}, err
-	}
-	if response == nil {
-		return &proto.RemoveNodeResponse{MigratedFileCount: 0}, errors.New("source node returned an empty response")
-	}
-	listFilesTime := time.Since(start)
-	log.Printf("RemoveNode ListFiles time: %.3f ms", durationMilliseconds(listFilesTime))
-	log.Printf("Number of files: %v\n", len(response.Entries))
-
-	start = time.Now()
-	written, readTime, writeTime, err := migrateFilesBatch(ctx, srcClient, dstClient, response.Entries)
-
-	log.Printf("RemoveNode batch ReadFiles time: %.3f ms", durationMilliseconds(readTime))
-	log.Printf("RemoveNode batch WriteFiles time: %.3f ms", durationMilliseconds(writeTime))
-
-	if err != nil {
-		return &proto.RemoveNodeResponse{MigratedFileCount: int32(written)}, err
+	sources := []string{addr}
+	if adding {
+		if exists {
+			return 0, status.Errorf(codes.AlreadyExists, "storage node %s already exists", addr)
+		}
+		_, closeClient, err := ns.dialNode(ctx, addr)
+		if err != nil {
+			return 0, err
+		}
+		closeClient()
+		proposedServers[addr] = struct{}{}
+		// Each virtual point can take files from a different physical node.
+		sources = make([]string, 0, len(currentServers))
+		for source := range currentServers {
+			sources = append(sources, source)
+		}
+		sort.Strings(sources)
+	} else {
+		if !exists {
+			return 0, status.Errorf(codes.NotFound, "storage node %s does not exist", addr)
+		}
+		if len(currentServers) <= 1 {
+			return 0, status.Error(codes.FailedPrecondition, "cannot remove the last storage node")
+		}
+		delete(proposedServers, addr)
 	}
 
-	if written != len(response.Entries) {
-		return &proto.RemoveNodeResponse{
-			MigratedFileCount: int32(written),
-		}, fmt.Errorf("incomplete migration: wrote %d of %d files", written, len(response.Entries))
-	}
-	end := time.Since(start)
-
-	log.Printf("RemoveNode: Time taken to migrate files: %.3f ms\n", durationMilliseconds(end))
-	if len(response.Entries) > 0 {
-		log.Printf(
-			"RemoveNode: Average time per file: %.3f ms",
-			durationMilliseconds(end)/float64(len(response.Entries)),
-		)
+	proposedRing := buildHashRing(proposedServers)
+	total := 0
+	for _, source := range sources {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		written, err := ns.migrateSource(ctx, source, currentRing, proposedRing)
+		total += written
+		if err != nil {
+			return total, err
+		}
 	}
 
 	ns.mu.Lock()
+	defer ns.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		ns.mu.Unlock()
-		return &proto.RemoveNodeResponse{MigratedFileCount: int32(written)}, err
+		return total, err
 	}
-
-	ns.storageIds = proposedIDs
-	ns.storageServers = proposedServers
-	ns.mu.Unlock()
-
-	return &proto.RemoveNodeResponse{MigratedFileCount: int32(len(response.Entries))}, nil
+	ns.ring, ns.storageServers = proposedRing, proposedServers
+	return total, nil
 }
 
 func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination storageRPCClient, entries []*proto.FileEntry) (int, time.Duration, time.Duration, error) {
@@ -709,26 +534,95 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 	return written, totalReadTime, totalWriteTime, firstErr
 }
 
-func findStorageAddr(key string, storageIDs []uint64, storageServers map[uint64]string) string {
-	if len(storageIDs) == 0 {
-		return ""
+func cloneStorageServers(source map[string]struct{}) map[string]struct{} {
+	result := make(map[string]struct{}, len(source)+1)
+
+	for addr := range source {
+		result[addr] = struct{}{}
 	}
 
-	objectID := HashStringToUint64(key)
-	for _, id := range storageIDs {
-		if objectID <= id {
-			return storageServers[id]
-		}
-	}
-	return storageServers[storageIDs[0]]
+	return result
 }
 
-func cloneStorageServers(source map[uint64]string) map[uint64]string {
-	result := make(map[uint64]string, len(source)+1)
-	for id, address := range source {
-		result[id] = address
+func (ns *NetworkVideoContentService) migrateToDestination(ctx context.Context, srcClient storageRPCClient, destAddr string, entries []*proto.FileEntry) (int, error) {
+	dstClient, closeDestination, err := ns.dialNode(ctx, destAddr)
+	if err != nil {
+		return 0, err
 	}
-	return result
+	defer closeDestination()
+
+	written, readTime, writeTime, err := migrateFilesBatch(ctx, srcClient, dstClient, entries)
+
+	log.Printf("Migration to %s: read=%v, write=%v", destAddr, readTime, writeTime)
+
+	if err != nil {
+		return written, err
+	}
+
+	if written != len(entries) {
+		return written, fmt.Errorf("migrated %d of %d files", written, len(entries))
+	}
+
+	return written, nil
+}
+
+func (ns *NetworkVideoContentService) migrateSource(ctx context.Context, sourceAddr string, currentRing, proposedRing []virtualNode) (int, error) {
+	srcClient, closeSource, err := ns.dialNode(ctx, sourceAddr)
+	if err != nil {
+		return 0, err
+	}
+	defer closeSource()
+
+	rpcCtx, cancel := context.WithTimeout(ctx, migrationRPCTimeout)
+	response, err := srcClient.ListFiles(rpcCtx, &proto.BatchReadRequest{})
+	cancel()
+	if err != nil {
+		return 0, err
+	}
+
+	if response == nil {
+		return 0, errors.New("source returned an empty response")
+	}
+
+	grouped := make(map[string][]*proto.FileEntry)
+
+	for _, entry := range response.Entries {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if entry == nil {
+			return 0, errors.New("missing file entry")
+		}
+		key := entry.VideoId + "/" + entry.Filename
+
+		oldAddr := findVirtualStorageAddr(key, currentRing)
+		newAddr := findVirtualStorageAddr(key, proposedRing)
+
+		if oldAddr != sourceAddr {
+			continue
+		}
+
+		if newAddr == "" {
+			return 0, errors.New("no migration destination")
+		}
+
+		if oldAddr != newAddr {
+			grouped[newAddr] = append(grouped[newAddr], entry)
+		}
+	}
+
+	total := 0
+
+	for destAddr, entries := range grouped {
+		written, err := ns.migrateToDestination(ctx, srcClient, destAddr, entries)
+		total += written
+
+		if err != nil {
+			return total, err
+		}
+	}
+
+	return total, nil
 }
 
 func (ns *NetworkVideoContentService) dialNode(ctx context.Context, address string) (storageRPCClient, func() error, error) {
@@ -768,16 +662,18 @@ func (ns *NetworkVideoContentService) dialNode(ctx context.Context, address stri
 
 func (ns *NetworkVideoContentService) ListNodes(ctx context.Context, req *proto.ListNodesRequest) (*proto.ListNodesResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
+		return nil, adminError(err)
 	}
 	ns.mu.RLock()
 	defer ns.mu.RUnlock()
 
-	nodes := make([]string, 0, len(ns.storageIds))
+	nodes := make([]string, 0, len(ns.storageServers))
 
-	for _, id := range ns.storageIds {
-		nodes = append(nodes, ns.storageServers[id])
+	for addr := range ns.storageServers {
+		nodes = append(nodes, addr)
 	}
+
+	sort.Strings(nodes)
 
 	return &proto.ListNodesResponse{Nodes: nodes}, nil
 }

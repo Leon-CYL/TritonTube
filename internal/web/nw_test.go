@@ -60,9 +60,9 @@ func TestHashRingDeterministicPlacement(t *testing.T) {
 		key  string
 		want string
 	}{
-		{key: "video-0/segment.m4s", want: "node-a:9001"},
-		{key: "video-1/segment.m4s", want: "node-c:9003"},
-		{key: "video-9/segment.m4s", want: "node-b:9002"},
+		{key: "video-0/segment.m4s", want: "node-c:9003"},
+		{key: "video-1/segment.m4s", want: "node-b:9002"},
+		{key: "video-9/segment.m4s", want: "node-a:9001"},
 	}
 
 	for _, tt := range tests {
@@ -105,14 +105,14 @@ func TestHashRingPlacementDoesNotDependOnInputOrder(t *testing.T) {
 
 func TestHashRingWraparound(t *testing.T) {
 	ring := NewNetworkVideoContentService(testStorageNodes)
-	key := "video-1/segment.m4s"
+	key := "video-21/segment.m4s"
 
-	largestNodeID := ring.storageIds[len(ring.storageIds)-1]
+	largestNodeID := ring.ring[len(ring.ring)-1].hash
 	if keyID := HashStringToUint64(key); keyID <= largestNodeID {
 		t.Fatalf("test key hash %d must be larger than largest node hash %d", keyID, largestNodeID)
 	}
 
-	firstNode := ring.storageServers[ring.storageIds[0]]
+	firstNode := ring.ring[0].addr
 	if got := ring.FindStorageAddr(key); got != firstNode {
 		t.Fatalf("wraparound owner = %q, want first ring node %q", got, firstNode)
 	}
@@ -217,8 +217,7 @@ func TestHashRingDistributionAcrossNodes(t *testing.T) {
 		share := percentage(count, keyCount)
 		t.Logf("%s owns %d/%d keys (%.2f%%)", node, count, keyCount, share)
 
-		// The current ring intentionally has one point per node, so this is a
-		// broad smoke-test threshold rather than a strict balance guarantee.
+		// Check that each physical node receives a meaningful share.
 		if share < 5 || share > 60 {
 			t.Errorf("%s owns %.2f%% of keys, outside expected 5%%-60%% range", node, share)
 		}
@@ -491,7 +490,7 @@ func TestAddNodeCopiesOnlyReassignedFiles(t *testing.T) {
 	if len(expected) != 0 {
 		t.Fatalf("AddNode omitted %d reassigned files", len(expected))
 	}
-	if _, exists := service.storageServers[HashStringToUint64(destinationAddress)]; !exists {
+	if _, exists := service.storageServers[destinationAddress]; !exists {
 		t.Fatal("destination was not published after successful migration")
 	}
 }
@@ -520,7 +519,7 @@ func TestAddNodeWithNoFilesToMove(t *testing.T) {
 	if len(destination.writeRequests) != 0 {
 		t.Fatalf("empty migration made %d WriteFile calls, want 0", len(destination.writeRequests))
 	}
-	if _, exists := service.storageServers[HashStringToUint64(destinationAddress)]; !exists {
+	if _, exists := service.storageServers[destinationAddress]; !exists {
 		t.Fatal("destination was not published after empty migration")
 	}
 }
@@ -567,7 +566,7 @@ func TestAddNodeFailureKeepsOldRing(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			service := NewNetworkVideoContentService([]string{sourceAddress})
-			oldIDs := append([]uint64(nil), service.storageIds...)
+			oldRing := append([]virtualNode(nil), service.ring...)
 			oldServers := cloneStorageServers(service.storageServers)
 			configureMigrationFakes(t, service, map[string]*fakeStorageRPCClient{
 				sourceAddress:      tt.source,
@@ -578,8 +577,8 @@ func TestAddNodeFailureKeepsOldRing(t *testing.T) {
 			if status.Code(err) != codes.Internal {
 				t.Fatalf("want Internal, got %v", err)
 			}
-			if !reflect.DeepEqual(service.storageIds, oldIDs) {
-				t.Fatalf("storage IDs changed after failure: got %v want %v", service.storageIds, oldIDs)
+			if !reflect.DeepEqual(service.ring, oldRing) {
+				t.Fatalf("virtual ring changed after failure: got %v want %v", service.ring, oldRing)
 			}
 			if !reflect.DeepEqual(service.storageServers, oldServers) {
 				t.Fatalf("storage servers changed after failure: got %v want %v", service.storageServers, oldServers)
@@ -620,8 +619,8 @@ func TestRemoveNodeMigratesAllFilesBeforePublishingRing(t *testing.T) {
 	if writtenRequests != len(entries) {
 		t.Fatalf("destination did not receive all files: %+v", destination.writeRequests)
 	}
-	if len(service.storageIds) != 1 || service.storageServers[service.storageIds[0]] != destinationAddress {
-		t.Fatalf("ring after removal = %v / %v", service.storageIds, service.storageServers)
+	if len(service.storageServers) != 1 || len(service.ring) != virtualNodesPerNode || service.ring[0].addr != destinationAddress {
+		t.Fatalf("ring after removal = %v / %v", service.ring, service.storageServers)
 	}
 }
 
@@ -670,7 +669,7 @@ func TestRemoveNodeFailureKeepsOldRing(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			service := NewNetworkVideoContentService([]string{sourceAddress, destinationAddress})
-			oldIDs := append([]uint64(nil), service.storageIds...)
+			oldRing := append([]virtualNode(nil), service.ring...)
 			oldServers := cloneStorageServers(service.storageServers)
 			configureMigrationFakes(t, service, map[string]*fakeStorageRPCClient{
 				sourceAddress:      tt.source,
@@ -681,7 +680,7 @@ func TestRemoveNodeFailureKeepsOldRing(t *testing.T) {
 			if status.Code(err) != codes.Internal {
 				t.Fatalf("want Internal, got %v", err)
 			}
-			if !reflect.DeepEqual(service.storageIds, oldIDs) ||
+			if !reflect.DeepEqual(service.ring, oldRing) ||
 				!reflect.DeepEqual(service.storageServers, oldServers) {
 				t.Fatal("ring changed after failed removal")
 			}
@@ -720,7 +719,7 @@ func TestAddNodeUnreachableDestinationKeepsOldRing(t *testing.T) {
 	const destinationAddress = "node-d:9004"
 
 	service := NewNetworkVideoContentService([]string{sourceAddress})
-	oldIDs := append([]uint64(nil), service.storageIds...)
+	oldRing := append([]virtualNode(nil), service.ring...)
 	oldServers := cloneStorageServers(service.storageServers)
 	service.dialStorageNode = func(address string) (storageRPCClient, func() error, error) {
 		if address == destinationAddress {
@@ -733,7 +732,7 @@ func TestAddNodeUnreachableDestinationKeepsOldRing(t *testing.T) {
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("want Unavailable, got %v", err)
 	}
-	if !reflect.DeepEqual(service.storageIds, oldIDs) ||
+	if !reflect.DeepEqual(service.ring, oldRing) ||
 		!reflect.DeepEqual(service.storageServers, oldServers) {
 		t.Fatal("ring changed after destination verification failed")
 	}
@@ -908,7 +907,45 @@ func TestAddFirstNodeCanceledDuringDial(t *testing.T) {
 	if status.Code(err) != codes.Canceled || resp == nil || resp.MigratedFileCount != 0 {
 		t.Fatalf("AddNode returned %v, %v, want zero migrated files and cancellation", resp, err)
 	}
-	if len(service.storageIds) != 0 || len(service.storageServers) != 0 {
+	if len(service.ring) != 0 || len(service.storageServers) != 0 {
 		t.Fatal("canceled first node was published")
+	}
+}
+
+func TestVirtualNodeMigrationRoundTrip(t *testing.T) {
+	const added = "node-d:9004"
+	service := NewNetworkVideoContentService(testStorageNodes)
+	expanded := NewNetworkVideoContentService(appendCopy(testStorageNodes, added))
+	clients := make(map[string]*fakeStorageRPCClient)
+	for _, addr := range appendCopy(testStorageNodes, added) {
+		clients[addr] = &fakeStorageRPCClient{readResponse: &proto.BatchReadResponse{}}
+	}
+	configureMigrationFakes(t, service, clients)
+	// Select one reassigned key from each physical source.
+	for i := 0; i < 10000; i++ {
+		video := fmt.Sprintf("video-%d", i)
+		key := video + "/chunk"
+		owner := service.FindStorageAddr(key)
+		listing := clients[owner].readResponse
+		if len(listing.Entries) == 0 && expanded.FindStorageAddr(key) == added {
+			listing.Entries = append(listing.Entries, &proto.FileEntry{VideoId: video, Filename: "chunk", Data: []byte(video)})
+		}
+	}
+	add, err := service.AddNode(t.Context(), &proto.AddNodeRequest{NodeAddress: added})
+	if err != nil || int(add.GetMigratedFileCount()) != len(testStorageNodes) {
+		t.Fatalf("add: %v, %v", add, err)
+	}
+	for _, req := range clients[added].writeRequests {
+		clients[added].readResponse.Entries = append(clients[added].readResponse.Entries, req.Entries...)
+	}
+	remove, err := service.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: added})
+	if err != nil || remove.GetMigratedFileCount() != add.GetMigratedFileCount() {
+		t.Fatalf("remove: %v, %v", remove, err)
+	}
+	for _, addr := range testStorageNodes {
+		c := clients[addr]
+		if len(c.writeRequests) != 1 || !reflect.DeepEqual(c.writeRequests[0].Entries, c.readResponse.Entries) {
+			t.Fatalf("original files were not restored to %s", addr)
+		}
 	}
 }
