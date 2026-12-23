@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"testing"
 	"tritontube/internal/proto"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func newServer(t *testing.T) *StorageServer {
@@ -263,8 +266,8 @@ func TestReadFileError(t *testing.T) {
 	}
 
 	_, err := server.ReadFile(t.Context(), readFileReq)
-	if err == nil {
-		t.Fatalf("Expect a read file Error for not exist file\n")
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("ReadFile: want NotFound, got %v", err)
 	}
 }
 
@@ -305,8 +308,8 @@ func TestWriteFileRejectsInvalidPath(t *testing.T) {
 				Filename: tt.filename,
 				Data:     []byte("data"),
 			})
-			if err == nil {
-				t.Fatalf("WriteFile(%q, %q) expected an error\n", tt.videoID, tt.filename)
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("WriteFile(%q, %q): want InvalidArgument, got %v", tt.videoID, tt.filename, err)
 			}
 		})
 	}
@@ -338,8 +341,8 @@ func TestWriteFilesCancelledContext(t *testing.T) {
 			},
 		},
 	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("WriteFiles error = %v, want context.Canceled\n", err)
+	if status.Code(err) != codes.Canceled {
+		t.Fatalf("WriteFiles error = %v, want codes.Canceled\n", err)
 	}
 	if response.Cnt != 0 {
 		t.Fatalf("WriteFiles cancelled count = %d, want 0\n", response.Cnt)
@@ -357,8 +360,8 @@ func TestReadFilesCancelledContext(t *testing.T) {
 	cancel()
 
 	response, err := server.ReadFiles(ctx, &proto.BatchReadRequest{})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("ReadFiles error = %v, want context.Canceled\n", err)
+	if status.Code(err) != codes.Canceled {
+		t.Fatalf("ReadFiles error = %v, want codes.Canceled\n", err)
 	}
 	if len(response.Entries) != 0 {
 		t.Fatalf("ReadFiles cancelled response contains %d entries, want 0\n", len(response.Entries))

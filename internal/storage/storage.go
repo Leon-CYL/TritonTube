@@ -12,6 +12,9 @@ import (
 	"syscall"
 	"time"
 	"tritontube/internal/proto"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const temporaryFilePrefix = ".tritontube-tmp-"
@@ -63,24 +66,50 @@ func atomicWriteFile(filePath string, data []byte) error {
 	return os.Rename(tmp.Name(), filePath)
 }
 
+func storageError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return status.Error(codes.Canceled, "operation canceled")
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(codes.DeadlineExceeded, "deadline exceeded")
+	case errors.Is(err, syscall.ENOSPC):
+		return status.Error(codes.ResourceExhausted, "insufficient storage space")
+	default:
+		log.Printf("Storage operation failed: %v", err)
+		return status.Error(codes.Internal, "storage operation failed")
+	}
+}
+
+func readStoredFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, status.Error(codes.NotFound, "file not found")
+	}
+	return data, storageError(err)
+}
+
 // WriteFile writes a single file to the server's storage directory.
 func (ss *StorageServer) WriteFile(ctx context.Context, req *proto.WriteRequest) (*proto.WriteResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return &proto.WriteResponse{}, err
+		return nil, storageError(err)
 	}
-	filePath, err := ss.filePath(req.VideoId, req.Filename)
+	filePath, err := ss.filePath(req.GetVideoId(), req.GetFilename())
 	if err != nil {
-		return &proto.WriteResponse{}, err
+		return nil, err
 	}
 
 	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
-		log.Printf("Storage: Create directory failed: %v\n", err)
-		return &proto.WriteResponse{}, err
+		return nil, storageError(err)
 	}
 
 	if err := atomicWriteFile(filePath, req.Data); err != nil {
-		log.Printf("Storage: Write file failed: %v\n", err)
-		return &proto.WriteResponse{}, err
+		return nil, storageError(err)
 	}
 
 	return &proto.WriteResponse{}, nil
@@ -89,24 +118,25 @@ func (ss *StorageServer) WriteFile(ctx context.Context, req *proto.WriteRequest)
 // WriteFiles writes a batch of files to the server's storage directory.
 func (ss *StorageServer) WriteFiles(ctx context.Context, req *proto.BatchWriteRequest) (*proto.BatchWriteResponse, error) {
 	var count uint32
-	for _, entry := range req.Entries {
+	if err := ctx.Err(); err != nil {
+		return &proto.BatchWriteResponse{}, storageError(err)
+	}
+	for _, entry := range req.GetEntries() {
 		if err := ctx.Err(); err != nil {
-			return &proto.BatchWriteResponse{Cnt: count}, err
+			return &proto.BatchWriteResponse{Cnt: count}, storageError(err)
 		}
 
-		filePath, err := ss.filePath(entry.VideoId, entry.Filename)
+		filePath, err := ss.filePath(entry.GetVideoId(), entry.GetFilename())
 		if err != nil {
 			return &proto.BatchWriteResponse{Cnt: count}, err
 		}
 
 		if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
-			log.Printf("Storage: Create directory failed: %v\n", err)
-			return &proto.BatchWriteResponse{Cnt: count}, err
+			return &proto.BatchWriteResponse{Cnt: count}, storageError(err)
 		}
 
 		if err := atomicWriteFile(filePath, entry.Data); err != nil {
-			log.Printf("Storage: Write file failed: %v\n", err)
-			return &proto.BatchWriteResponse{Cnt: count}, err
+			return &proto.BatchWriteResponse{Cnt: count}, storageError(err)
 		}
 		count++
 	}
@@ -117,18 +147,17 @@ func (ss *StorageServer) WriteFiles(ctx context.Context, req *proto.BatchWriteRe
 // ReadFile reads a single file from the server's storage directory.
 func (ss *StorageServer) ReadFile(ctx context.Context, req *proto.ReadRequest) (*proto.ReadResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return &proto.ReadResponse{}, err
+		return nil, storageError(err)
 	}
-	filePath, err := ss.filePath(req.VideoId, req.Filename)
+	filePath, err := ss.filePath(req.GetVideoId(), req.GetFilename())
 	if err != nil {
-		return &proto.ReadResponse{Data: nil}, err
+		return nil, err
 	}
 
 	start := time.Now()
-	data, err := os.ReadFile(filePath)
+	data, err := readStoredFile(filePath)
 	if err != nil {
-		log.Printf("Storage: Read file failed: %v\n", err)
-		return &proto.ReadResponse{Data: nil}, err
+		return nil, err
 	}
 
 	fileReadTime := time.Since(start)
@@ -145,17 +174,17 @@ func (ss *StorageServer) ReadFiles(ctx context.Context, req *proto.BatchReadRequ
 		entries := make([]*proto.FileEntry, 0, len(req.Requests))
 		for _, request := range req.Requests {
 			if err := ctx.Err(); err != nil {
-				return &proto.BatchReadResponse{Entries: entries}, err
+				return &proto.BatchReadResponse{Entries: entries}, storageError(err)
 			}
 
-			filePath, err := ss.filePath(request.VideoId, request.Filename)
+			filePath, err := ss.filePath(request.GetVideoId(), request.GetFilename())
 			if err != nil {
 				return &proto.BatchReadResponse{Entries: entries}, err
 			}
 
-			data, err := os.ReadFile(filePath)
+			data, err := readStoredFile(filePath)
 			if err != nil {
-				return &proto.BatchReadResponse{Entries: entries}, fmt.Errorf("read %q: %w", filePath, err)
+				return &proto.BatchReadResponse{Entries: entries}, err
 			}
 
 			entries = append(entries, &proto.FileEntry{
@@ -209,8 +238,7 @@ func (ss *StorageServer) ReadFiles(ctx context.Context, req *proto.BatchReadRequ
 	})
 
 	if err != nil {
-		log.Printf("Storage: Read files failed: %v\n", err)
-		return &proto.BatchReadResponse{Entries: entries}, err
+		return &proto.BatchReadResponse{Entries: entries}, storageError(err)
 	}
 
 	log.Printf("Storage: Found %d files\n", len(entries))
@@ -262,7 +290,7 @@ func (ss *StorageServer) ListFiles(ctx context.Context, req *proto.BatchReadRequ
 	})
 
 	if err != nil {
-		return &proto.BatchReadResponse{Entries: entries}, err
+		return &proto.BatchReadResponse{Entries: entries}, storageError(err)
 	}
 
 	return &proto.BatchReadResponse{Entries: entries}, nil
@@ -270,48 +298,48 @@ func (ss *StorageServer) ListFiles(ctx context.Context, req *proto.BatchReadRequ
 
 func (ss *StorageServer) DeleteVideo(ctx context.Context, req *proto.DeleteVideoRequest) (*proto.DeleteVideoResponse, error) {
 
-    if err := ctx.Err(); err != nil {
-        return nil, err
-    }
+	if err := ctx.Err(); err != nil {
+		return nil, storageError(err)
+	}
 
-    videoID := req.GetVideoId()
+	videoID := req.GetVideoId()
 
-    if videoID == "" || videoID == "." || videoID == ".." ||
-        strings.ContainsAny(videoID, `/\`) ||
-        strings.ContainsRune(videoID, 0) {
+	if videoID == "" || videoID == "." || videoID == ".." ||
+		strings.ContainsAny(videoID, `/\`) ||
+		strings.ContainsRune(videoID, 0) {
 
-        return nil, fmt.Errorf("invalid video ID")
-    }
+		return nil, status.Error(codes.InvalidArgument, "invalid video ID")
+	}
 
-    videoPath := filepath.Join(ss.basePath, videoID)
+	videoPath := filepath.Join(ss.basePath, videoID)
 
-    if err := os.RemoveAll(videoPath); err != nil {
-        return nil, err
-    }
+	if err := os.RemoveAll(videoPath); err != nil {
+		return nil, storageError(err)
+	}
 
-    return &proto.DeleteVideoResponse{}, nil
+	return &proto.DeleteVideoResponse{}, nil
 }
 
 func (ss *StorageServer) filePath(videoID, filename string) (string, error) {
 	if videoID == "" || filename == "" {
-		return "", fmt.Errorf("video ID and filename must not be empty")
+		return "", status.Error(codes.InvalidArgument, "video ID and filename must not be empty")
 	}
 
 	if strings.HasPrefix(filepath.Base(filename), temporaryFilePrefix) {
-		return "", errors.New("reserved filename prefix")
+		return "", status.Error(codes.InvalidArgument, "reserved filename prefix")
 	}
 
 	basePath, err := filepath.Abs(ss.basePath)
 	if err != nil {
-		return "", err
+		return "", storageError(err)
 	}
 	filePath := filepath.Join(basePath, videoID, filename)
 	relativePath, err := filepath.Rel(basePath, filePath)
 	if err != nil {
-		return "", err
+		return "", storageError(err)
 	}
 	if relativePath == ".." || len(relativePath) >= 3 && relativePath[:3] == ".."+string(filepath.Separator) {
-		return "", fmt.Errorf("file path escapes storage directory")
+		return "", status.Error(codes.InvalidArgument, "file path escapes storage directory")
 	}
 
 	return filePath, nil

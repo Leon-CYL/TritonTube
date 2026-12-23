@@ -13,6 +13,9 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"tritontube/internal/proto"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Leave connections in the listen queue so the peer never completes a handshake.
@@ -185,7 +188,7 @@ func TestQueuedMigrationCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := s.RemoveNode(ctx, &proto.RemoveNodeRequest{NodeAddress: testStorageNodes[0]})
-	if !errors.Is(err, context.Canceled) || len(s.storageIds) != len(testStorageNodes) {
+	if status.Code(err) != codes.Canceled || len(s.storageIds) != len(testStorageNodes) {
 		t.Fatalf("canceled removal: %v, ring %v", err, s.storageIds)
 	}
 }

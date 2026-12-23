@@ -3,11 +3,18 @@ package web
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type recordingContentService struct {
@@ -79,5 +86,70 @@ func TestStoreDASHFilesUsesBoundedBatches(t *testing.T) {
 		if size < 1 || size > uploadBatchSize {
 			t.Fatalf("batch size = %d, want 1..%d", size, uploadBatchSize)
 		}
+	}
+}
+
+type readyMetadata struct{ VideoMetadataService }
+
+func (readyMetadata) Read(context.Context, string) (*VideoMetadata, error) {
+	return &VideoMetadata{Status: VideoReady}, nil
+}
+
+type failedContentRead struct {
+	VideoContentService
+	err error
+}
+
+func (c failedContentRead) Read(context.Context, string, string) ([]byte, error) { return nil, c.err }
+
+func TestContentErrorResponses(t *testing.T) {
+	for _, tc := range []struct {
+		code codes.Code
+		want int
+	}{
+		{codes.InvalidArgument, 400}, {codes.NotFound, 404},
+		{codes.AlreadyExists, 409}, {codes.FailedPrecondition, 409},
+		{codes.ResourceExhausted, 503}, {codes.Unavailable, 503}, {codes.Canceled, 503},
+		{codes.DeadlineExceeded, 504}, {codes.Internal, 500}, {codes.Unknown, 500},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			err := fmt.Errorf("read: %w", status.Error(tc.code, "private storage detail"))
+			s := NewServer(readyMetadata{}, failedContentRead{err: err})
+			w := httptest.NewRecorder()
+			s.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/content/video/segment.m4s", nil))
+			if w.Code != tc.want || strings.TrimSpace(w.Body.String()) != http.StatusText(tc.want) {
+				t.Fatalf("got %d %q, want %d with standard status text", w.Code, w.Body.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestContentStorageConnectionErrors(t *testing.T) {
+	stalled := stalledEndpoint(t)
+	offline, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := offline.Addr().String()
+	if err := offline.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, addr string
+		want       int
+	}{
+		{"connection refused", addr, http.StatusServiceUnavailable},
+		{"handshake stalled", stalled, http.StatusGatewayTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			s := NewServer(readyMetadata{}, NewNetworkVideoContentService([]string{tc.addr}))
+			w := httptest.NewRecorder()
+			s.mux.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/content/video/chunk.m4s", nil))
+			if w.Code != tc.want {
+				t.Fatalf("status %d, want %d", w.Code, tc.want)
+			}
+		})
 	}
 }

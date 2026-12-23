@@ -11,6 +11,8 @@ import (
 	"tritontube/internal/proto"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var testStorageNodes = []string{
@@ -422,8 +424,8 @@ func TestAddNodeRejectsDuplicate(t *testing.T) {
 	}
 
 	_, err := service.AddNode(t.Context(), &proto.AddNodeRequest{NodeAddress: address})
-	if err == nil {
-		t.Fatal("AddNode expected duplicate-node error")
+	if status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("want AlreadyExists, got %v", err)
 	}
 }
 
@@ -573,8 +575,8 @@ func TestAddNodeFailureKeepsOldRing(t *testing.T) {
 			})
 
 			_, err := service.AddNode(t.Context(), &proto.AddNodeRequest{NodeAddress: destinationAddress})
-			if err == nil {
-				t.Fatal("AddNode expected migration error")
+			if status.Code(err) != codes.Internal {
+				t.Fatalf("want Internal, got %v", err)
 			}
 			if !reflect.DeepEqual(service.storageIds, oldIDs) {
 				t.Fatalf("storage IDs changed after failure: got %v want %v", service.storageIds, oldIDs)
@@ -676,8 +678,8 @@ func TestRemoveNodeFailureKeepsOldRing(t *testing.T) {
 			})
 
 			_, err := service.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: sourceAddress})
-			if err == nil {
-				t.Fatal("RemoveNode expected migration error")
+			if status.Code(err) != codes.Internal {
+				t.Fatalf("want Internal, got %v", err)
 			}
 			if !reflect.DeepEqual(service.storageIds, oldIDs) ||
 				!reflect.DeepEqual(service.storageServers, oldServers) {
@@ -722,14 +724,14 @@ func TestAddNodeUnreachableDestinationKeepsOldRing(t *testing.T) {
 	oldServers := cloneStorageServers(service.storageServers)
 	service.dialStorageNode = func(address string) (storageRPCClient, func() error, error) {
 		if address == destinationAddress {
-			return nil, nil, errors.New("connection refused")
+			return nil, nil, status.Error(codes.Unavailable, "connection refused")
 		}
 		return &fakeStorageRPCClient{}, func() error { return nil }, nil
 	}
 
 	_, err := service.AddNode(t.Context(), &proto.AddNodeRequest{NodeAddress: destinationAddress})
-	if err == nil {
-		t.Fatal("AddNode expected an unreachable-destination error")
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("want Unavailable, got %v", err)
 	}
 	if !reflect.DeepEqual(service.storageIds, oldIDs) ||
 		!reflect.DeepEqual(service.storageServers, oldServers) {
@@ -741,16 +743,16 @@ func TestRemoveNodeValidation(t *testing.T) {
 	t.Run("last node", func(t *testing.T) {
 		service := NewNetworkVideoContentService([]string{"node-a:9001"})
 		_, err := service.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: "node-a:9001"})
-		if err == nil {
-			t.Fatal("RemoveNode expected last-node error")
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("want FailedPrecondition, got %v", err)
 		}
 	})
 
 	t.Run("unknown node", func(t *testing.T) {
 		service := NewNetworkVideoContentService([]string{"node-a:9001", "node-b:9002"})
 		_, err := service.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: "unknown:9003"})
-		if err == nil {
-			t.Fatal("RemoveNode expected unknown-node error")
+		if status.Code(err) != codes.NotFound {
+			t.Fatalf("want NotFound, got %v", err)
 		}
 	})
 }
@@ -903,7 +905,7 @@ func TestAddFirstNodeCanceledDuringDial(t *testing.T) {
 		return &fakeStorageRPCClient{}, func() error { return nil }, nil
 	}
 	resp, err := service.AddNode(ctx, &proto.AddNodeRequest{NodeAddress: testStorageNodes[0]})
-	if !errors.Is(err, context.Canceled) || resp == nil || resp.MigratedFileCount != 0 {
+	if status.Code(err) != codes.Canceled || resp == nil || resp.MigratedFileCount != 0 {
 		t.Fatalf("AddNode returned %v, %v, want zero migrated files and cancellation", resp, err)
 	}
 	if len(service.storageIds) != 0 || len(service.storageServers) != 0 {

@@ -9,7 +9,9 @@ import (
 	"tritontube/internal/proto"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -191,7 +193,7 @@ func TestStorageGRPCReadMissingFile(t *testing.T) {
 			Filename: "missing-file.m4s",
 		},
 	)
-	if err == nil {
-		t.Fatal("ReadFile expected an error for a missing file")
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("ReadFile: want NotFound, got %v", err)
 	}
 }

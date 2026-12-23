@@ -17,6 +17,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -79,10 +82,42 @@ func (s *server) Shutdown(ctx context.Context) error {
 	return s.httpServer.Shutdown(ctx)
 }
 
+func grpcToHTTPStatus(err error) int {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout
+	}
+	if errors.Is(err, context.Canceled) {
+		return http.StatusServiceUnavailable
+	}
+	switch status.Code(err) {
+	case codes.InvalidArgument:
+		return http.StatusBadRequest
+	case codes.NotFound:
+		return http.StatusNotFound
+	case codes.AlreadyExists, codes.FailedPrecondition:
+		return http.StatusConflict
+	case codes.Unavailable, codes.ResourceExhausted, codes.Canceled:
+		return http.StatusServiceUnavailable
+	case codes.DeadlineExceeded:
+		return http.StatusGatewayTimeout
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+func writeServiceError(w http.ResponseWriter, r *http.Request, operation string, err error) {
+	log.Printf("%s failed: %v", operation, err)
+	if r.Context().Err() == context.Canceled {
+		return
+	}
+	code := grpcToHTTPStatus(err)
+	http.Error(w, http.StatusText(code), code)
+}
+
 func (s *server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	videos, err := s.metadataService.List(r.Context())
 	if err != nil {
-		http.Error(w, "Failed to retrieve video list", http.StatusInternalServerError)
+		writeServiceError(w, r, "List videos", err)
 		return
 	}
 
@@ -166,7 +201,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		http.Error(w, "Failed to reserve video ID", http.StatusInternalServerError)
+		writeServiceError(w, r, "Reserve upload", err)
 		return
 	}
 	totalCheckTime := time.Since(start)
@@ -293,7 +328,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	start = time.Now()
 	entries, err := os.ReadDir(dashDir)
 	if err != nil {
-		http.Error(w, "Error reading DASH directory: "+err.Error(), http.StatusInternalServerError)
+		writeServiceError(w, r, "Scan DASH directory", err)
 		return
 	}
 	totalScanTime := time.Since(start)
@@ -303,8 +338,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	fileCount, expectedCount, uploadErr := s.storeDASHFiles(r.Context(), videoId, dashDir, entries)
 
 	if uploadErr != nil {
-		log.Printf("DASH upload failed after storing %d/%d files: %v", fileCount, expectedCount, uploadErr)
-		http.Error(w, "Failed to store DASH files", http.StatusInternalServerError)
+		writeServiceError(w, r, "Storage upload", uploadErr)
 		return
 	}
 	if expectedCount == 0 {
@@ -329,7 +363,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	start = time.Now()
 	err = s.metadataService.CompleteUpload(r.Context(), videoId, revision)
 	if err != nil {
-		http.Error(w, "Error saving metadata: "+err.Error(), http.StatusInternalServerError)
+		writeServiceError(w, r, "Complete upload", err)
 		return
 	}
 	totalMetadataTime := time.Since(start)
@@ -442,7 +476,7 @@ func (s *server) handleVideo(w http.ResponseWriter, r *http.Request) {
 	metadata, err := s.metadataService.Read(r.Context(), videoId)
 
 	if err != nil {
-		http.Error(w, "Metadata service unavailable", http.StatusServiceUnavailable)
+		writeServiceError(w, r, "Read metadata", err)
 		return
 	}
 
@@ -492,7 +526,7 @@ func (s *server) handleVideoContent(w http.ResponseWriter, r *http.Request) {
 
 	videoId = r.URL.Path[len("/content/"):]
 	parts := strings.Split(videoId, "/")
-	if len(parts) != 2 {
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		http.Error(w, "Invalid content path", http.StatusBadRequest)
 		return
 	}
@@ -505,7 +539,7 @@ func (s *server) handleVideoContent(w http.ResponseWriter, r *http.Request) {
 	metadata, err := s.metadataService.Read(r.Context(), videoId)
 
 	if err != nil {
-		http.Error(w, "Metadata service unavailable", http.StatusServiceUnavailable)
+		writeServiceError(w, r, "Read metadata", err)
 		return
 	}
 
@@ -516,9 +550,13 @@ func (s *server) handleVideoContent(w http.ResponseWriter, r *http.Request) {
 
 	content, err := s.contentService.Read(r.Context(), videoId, filename)
 
-	if err != nil || content == nil || len(content) == 0 {
-		log.Println("Video content not Found: " + filename)
-		http.Error(w, "Video content not Found", http.StatusInternalServerError)
+	if err != nil {
+		writeServiceError(w, r, "Content read", err)
+		return
+	}
+	if len(content) == 0 {
+		log.Printf("Storage returned empty content: %s/%s", videoId, filename)
+		http.Error(w, "Invalid stored content", http.StatusInternalServerError)
 		return
 	}
 

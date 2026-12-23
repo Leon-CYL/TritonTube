@@ -15,8 +15,10 @@ import (
 	"tritontube/internal/proto"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
 	gproto "google.golang.org/protobuf/proto"
 )
@@ -105,7 +107,7 @@ func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, 
 	start := time.Now()
 	storageAddr := ns.FindStorageAddr(filepath)
 	if storageAddr == "" {
-		return nil, fmt.Errorf("no valid storage address found for %s", filepath)
+		return nil, status.Error(codes.Unavailable, "no storage node available")
 	}
 	hashLookupTime := time.Since(start)
 	if contentReadLoggingEnabled() {
@@ -176,7 +178,7 @@ func splitBatches(entries []*proto.FileEntry, encodedSize func(*proto.FileEntry)
 			return nil, err
 		}
 		if size > storageBatchMaxBytes {
-			return nil, fmt.Errorf("file %s/%s exceeds batch size limit", entry.VideoId, entry.Filename)
+			return nil, status.Errorf(codes.ResourceExhausted, "file %s/%s exceeds batch size limit", entry.VideoId, entry.Filename)
 		}
 		if i-start >= storageBatchSize || used+size > storageBatchMaxBytes {
 			batches = append(batches, entries[start:i:i])
@@ -193,7 +195,7 @@ func splitBatches(entries []*proto.FileEntry, encodedSize func(*proto.FileEntry)
 // ListFiles supplies size_bytes only. ReadFiles returns data (field 3) instead.
 func migrationEntrySize(entry *proto.FileEntry) (int, error) {
 	if entry.SizeBytes > uint64(storageBatchMaxBytes) {
-		return 0, fmt.Errorf("file %s/%s exceeds migration batch limit", entry.VideoId, entry.Filename)
+		return 0, status.Errorf(codes.ResourceExhausted, "file %s/%s exceeds migration batch limit", entry.VideoId, entry.Filename)
 	}
 	size := gproto.Size(&proto.FileEntry{VideoId: entry.VideoId, Filename: entry.Filename})
 	if entry.SizeBytes > 0 {
@@ -208,7 +210,7 @@ func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []Co
 		key := file.VideoID + "/" + file.Filename
 		storageAddr := ns.FindStorageAddr(key)
 		if storageAddr == "" {
-			return 0, fmt.Errorf("no valid storage address found for %s", key)
+			return 0, status.Error(codes.Unavailable, "no storage node available")
 		}
 		grouped[storageAddr] = append(grouped[storageAddr], &proto.FileEntry{
 			VideoId: file.VideoID, Filename: file.Filename, Data: file.Data,
@@ -248,60 +250,77 @@ func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []Co
 
 func (ns *NetworkVideoContentService) DeleteVideo(ctx context.Context, videoID string) error {
 
-    // Prevent membership changes during cleanup.
-    select {
-    case ns.membershipSlot <- struct{}{}:
-        defer func() {
-            <-ns.membershipSlot
-        }()
-    case <-ctx.Done():
-        return ctx.Err()
-    }
+	// Prevent membership changes during cleanup.
+	select {
+	case ns.membershipSlot <- struct{}{}:
+		defer func() {
+			<-ns.membershipSlot
+		}()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
-    ns.mu.RLock()
+	ns.mu.RLock()
 
-    addresses := make([]string, 0, len(ns.storageServers))
+	addresses := make([]string, 0, len(ns.storageServers))
 
-    for _, addr := range ns.storageServers {
-        addresses = append(addresses, addr)
-    }
+	for _, addr := range ns.storageServers {
+		addresses = append(addresses, addr)
+	}
 
-    ns.mu.RUnlock()
+	ns.mu.RUnlock()
 
-    var result error
+	var result error
 
-    for _, addr := range addresses {
-        client, closeClient, err := ns.dialNode(ctx, addr)
+	for _, addr := range addresses {
+		client, closeClient, err := ns.dialNode(ctx, addr)
 
-        if err != nil {
-            result = errors.Join(result, fmt.Errorf("connect to %s: %w", addr, err))
-            continue
-        }
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("connect to %s: %w", addr, err))
+			continue
+		}
 
-        rpcCtx, cancel := context.WithTimeout(ctx, storageWriteTimeout)
+		rpcCtx, cancel := context.WithTimeout(ctx, storageWriteTimeout)
 
-        _, err = client.DeleteVideo(
-            rpcCtx,
-            &proto.DeleteVideoRequest{
-                VideoId: videoID,
-            },
-        )
+		_, err = client.DeleteVideo(
+			rpcCtx,
+			&proto.DeleteVideoRequest{
+				VideoId: videoID,
+			},
+		)
 
-        cancel()
-        closeClient()
+		cancel()
+		closeClient()
 
-        if err != nil {
-            result = errors.Join(result, fmt.Errorf("cleanup on %s: %w", addr, err))
-        }
-    }
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("cleanup on %s: %w", addr, err))
+		}
+	}
 
-    return result
+	return result
 }
 
+// adminError converts local failures at the RPC boundary without changing
+// status codes returned by storage nodes.
+func adminError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if st, ok := status.FromError(err); ok {
+		return st.Err()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return status.FromContextError(err).Err()
+	}
+	log.Printf("Admin operation failed: %v", err)
+	return status.Error(codes.Internal, "admin operation failed")
+}
 
-// Admin Logic
-
-func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.AddNodeRequest) (*proto.AddNodeResponse, error) {
+func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.AddNodeRequest) (resp *proto.AddNodeResponse, rpcErr error) {
+	defer func() { rpcErr = adminError(rpcErr) }()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, migrationTimeout)
 	defer cancel()
 	operationStart := time.Now()
@@ -317,8 +336,8 @@ func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.Ad
 		return &proto.AddNodeResponse{}, ctx.Err()
 	}
 
-	if req.NodeAddress == "" {
-		return &proto.AddNodeResponse{}, errors.New("storage node address must not be empty")
+	if req.GetNodeAddress() == "" {
+		return nil, status.Error(codes.InvalidArgument, "storage node address must not be empty")
 	}
 
 	newNodeId := HashStringToUint64(req.NodeAddress)
@@ -329,7 +348,7 @@ func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.Ad
 	ns.mu.RUnlock()
 
 	if exists {
-		return &proto.AddNodeResponse{MigratedFileCount: 0}, fmt.Errorf("storage node already exists: %s", req.NodeAddress)
+		return nil, status.Errorf(codes.AlreadyExists, "storage node %s already exists", req.NodeAddress)
 	}
 
 	start := time.Now()
@@ -436,7 +455,11 @@ func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.Ad
 	return &proto.AddNodeResponse{MigratedFileCount: int32(count)}, nil
 }
 
-func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto.RemoveNodeRequest) (*proto.RemoveNodeResponse, error) {
+func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto.RemoveNodeRequest) (resp *proto.RemoveNodeResponse, rpcErr error) {
+	defer func() { rpcErr = adminError(rpcErr) }()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, migrationTimeout)
 	defer cancel()
 	operationStart := time.Now()
@@ -452,18 +475,21 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 		return &proto.RemoveNodeResponse{}, ctx.Err()
 	}
 
+	if req.GetNodeAddress() == "" {
+		return nil, status.Error(codes.InvalidArgument, "storage node address must not be empty")
+	}
+
 	ns.mu.RLock()
 	currentIDs := append([]uint64(nil), ns.storageIds...)
 	currentServers := cloneStorageServers(ns.storageServers)
 	ns.mu.RUnlock()
 
-	if len(currentIDs) <= 1 {
-		return &proto.RemoveNodeResponse{MigratedFileCount: 0}, errors.New("cannot remove the last storage node")
-	}
-
 	removeNodeId := HashStringToUint64(req.NodeAddress)
 	if _, exists := currentServers[removeNodeId]; !exists {
-		return &proto.RemoveNodeResponse{MigratedFileCount: 0}, fmt.Errorf("storage node does not exist: %s", req.NodeAddress)
+		return nil, status.Errorf(codes.NotFound, "storage node %s does not exist", req.NodeAddress)
+	}
+	if len(currentIDs) <= 1 {
+		return nil, status.Error(codes.FailedPrecondition, "cannot remove the last storage node")
 	}
 
 	proposedIDs := make([]uint64, 0, len(currentIDs)-1)
@@ -606,7 +632,7 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 				}
 
 				if size := gproto.Size(readResponse); size > storageBatchMaxBytes {
-					results <- migrationResult{readTime: readTime, err: fmt.Errorf("read batch starting at file %d exceeds batch size limit: %d bytes", batch.start, size)}
+					results <- migrationResult{readTime: readTime, err: status.Errorf(codes.ResourceExhausted, "read batch starting at file %d exceeds batch size limit: %d bytes", batch.start, size)}
 					cancel()
 					return
 				}
@@ -728,6 +754,10 @@ func (ns *NetworkVideoContentService) dialNode(ctx context.Context, address stri
 	}
 	conn.Connect()
 	for state := conn.GetState(); state != connectivity.Ready; state = conn.GetState() {
+		if state == connectivity.TransientFailure {
+			conn.Close()
+			return nil, nil, status.Error(codes.Unavailable, "storage node unavailable")
+		}
 		if !conn.WaitForStateChange(dialCtx, state) {
 			conn.Close()
 			return nil, nil, dialCtx.Err()
@@ -737,6 +767,9 @@ func (ns *NetworkVideoContentService) dialNode(ctx context.Context, address stri
 }
 
 func (ns *NetworkVideoContentService) ListNodes(ctx context.Context, req *proto.ListNodesRequest) (*proto.ListNodesResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	ns.mu.RLock()
 	defer ns.mu.RUnlock()
 
