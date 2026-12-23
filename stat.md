@@ -83,3 +83,83 @@ more than once. The HTTP client is excluded. Short migrations have few samples.
 ```sh
 python3 benchmarks/read_segments.py --server 127.0.0.1:18080 storage/18090 storage/18091 storage/18092
 ```
+
+# Multithread baseline
+
+2026-12-22 • Git commit `2ce252b` • One local run
+
+| ID | Benchmark | Result |
+|---|---|---|
+| B1 | Video upload, four clips | 208.163 s total, 200.251 s FFmpeg, 5.637 s storage |
+| B2 | Segment retrieval, cache disabled | 603.87 req/s, p50 1.493 ms, p99 3.381 ms, 0 failures |
+| B3 | Segment retrieval, cold Redis cache | 1,564.40 req/s, p50 0.477 ms, p99 3.009 ms, 0 failures, 93.87% hits (9,387/10,000) |
+| B4 | Add storage node | 712 files, 2,902.946 ms transfer, 2,912.009 ms operation |
+| B5 | Remove storage node | 712 files, 3,254.780 ms transfer, 3,259.202 ms operation |
+| B6 | Consistent hashing, three nodes | 1,394 files, 326,039,540 bytes. Max/mean 2.24× by files and 2.18× by bytes |
+| B7 | Resource utilization | Peak 401.3% CPU and 997.7 MiB RSS |
+
+Compared with the single thread baseline, total upload time fell 15.0%.
+FFmpeg took 41.027 s less, while the storage phase took 2.863 s more.
+Uncached throughput fell 7.8% and cached throughput fell 26.6%. Both runs
+had the same cache hit rate. Adding and removing a node took 2.96× and
+2.42× as long, respectively.
+
+## Upload breakdown
+
+| Input under `data/` | Resolution | DASH files | Total (ms) | FFmpeg queue (ms) | FFmpeg (ms) | Storage (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| Lec01-Part1.mp4 | 720p | 475 | 36,843.956 | 0.001 | 34,471.452 | 1,769.561 |
+| Lec01-Part2.mp4 | 720p | 376 | 28,363.391 | 0.002 | 26,388.089 | 1,452.075 |
+| Lec01-Part3.mp4 | 1440p | 398 | 104,964.579 | 0.001 | 102,398.146 | 1,757.314 |
+| Lec01-Part4.mp4 | 1440p | 145 | 37,991.428 | 0.001 | 36,993.159 | 658.136 |
+
+FFmpeg accounted for 96.2% of total handler time. The server processed
+the four clips in order with two encoder threads and up to 64 upload workers.
+Storage time includes reading DASH files and writing them over gRPC.
+
+## Storage distribution before migration
+
+| Node on 127.0.0.1 | Files | Bytes |
+|---|---:|---:|
+| 18090 | 55 | 19,570,166 |
+| 18091 | 300 | 69,090,583 |
+| 18092 | 1,039 | 237,378,791 |
+
+The fourth node (port 18093) joined and then left the ring. Eight migration
+workers used batches capped at four files and 15 MiB of serialized data.
+Transfer time measures elapsed time across workers. Operation time also includes
+discovery and membership changes. SHA-256 checks matched 712 copies on the
+fourth node and all 1,394 original files after removal.
+
+## Resource samples
+
+| Phase | Samples | Mean CPU | Peak CPU | Mean RSS (MiB) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|
+| Upload | 771 | 324.7% | 401.3% | 478.9 | 997.7 |
+| Cache off | 62 | 159.0% | 178.6% | 585.1 | 694.7 |
+| Cache on | 24 | 150.6% | 165.2% | 361.5 | 439.1 |
+| Add node | 12 | 50.0% | 88.5% | 550.7 | 588.0 |
+| Remove node | 12 | 56.4% | 126.2% | 629.6 | 649.5 |
+
+CPU and RSS were sampled roughly every 250 ms across the web service, four
+storage processes, etcd, FFmpeg and Redis when active. The load client was
+excluded. One core equals 100%. Shared pages may be counted more than once.
+Short phases have fewer samples and may miss brief peaks.
+
+## Read workload and comparison limits
+
+The run used macOS arm64, Go 1.27.3, FFmpeg 7.1.1, one etcd 3.6.2 member
+and Redis 7.4.2 over loopback. The unchanged `benchmarks/read_segments.py`
+replayed the same 10,000 requests per mode with seed 42, an 80/20 access
+pattern and one request in flight. The client checked HTTP status and full
+body length. Percentiles use nearest rank over successful requests.
+
+B2 disabled Redis. Services restarted with the same files before B3, with
+an empty dedicated Redis instance and no warm-up. Hits and misses came
+from Redis keyspace counters. The OS file cache was left intact.
+
+This baseline measures parallel writes and migration under the original
+client workload. It does not measure peak concurrent playback capacity.
+The current version checks video readiness in etcd on each segment request
+and uses synced, atomic file writes. The two runs also differed in background
+machine load. Timing differences cannot be attributed solely to threading.
