@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"sync"
 	"testing"
 
@@ -54,25 +55,19 @@ func TestHashStringToUint64(t *testing.T) {
 }
 
 func TestHashRingDeterministicPlacement(t *testing.T) {
-	ring := NewNetworkVideoContentService(testStorageNodes)
+	first := NewNetworkVideoContentService(testStorageNodes)
+	second := NewNetworkVideoContentService(testStorageNodes)
 
-	tests := []struct {
-		key  string
-		want string
-	}{
-		{key: "video-0/segment.m4s", want: "node-c:9003"},
-		{key: "video-1/segment.m4s", want: "node-b:9002"},
-		{key: "video-9/segment.m4s", want: "node-a:9001"},
+	if !reflect.DeepEqual(first.ring, second.ring) {
+		t.Fatal("hash ring construction is not deterministic")
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.key, func(t *testing.T) {
-			for range 10 {
-				if got := ring.FindStorageAddr(tt.key); got != tt.want {
-					t.Fatalf("FindStorageAddr(%q) = %q, want %q", tt.key, got, tt.want)
-				}
-			}
-		})
+	for i := 0; i < 10000; i++ {
+		key := testKey(i)
+
+		if first.FindStorageAddr(key) != second.FindStorageAddr(key) {
+			t.Fatalf("inconsistent placement for %s", key)
+		}
 	}
 }
 
@@ -104,17 +99,33 @@ func TestHashRingPlacementDoesNotDependOnInputOrder(t *testing.T) {
 }
 
 func TestHashRingWraparound(t *testing.T) {
-	ring := NewNetworkVideoContentService(testStorageNodes)
-	key := "video-21/segment.m4s"
-
-	largestNodeID := ring.ring[len(ring.ring)-1].hash
-	if keyID := HashStringToUint64(key); keyID <= largestNodeID {
-		t.Fatalf("test key hash %d must be larger than largest node hash %d", keyID, largestNodeID)
+	ring := []virtualNode{
+		{hash: 10, addr: "node-a"},
+		{hash: 20, addr: "node-b"},
 	}
 
-	firstNode := ring.ring[0].addr
-	if got := ring.FindStorageAddr(key); got != firstNode {
-		t.Fatalf("wraparound owner = %q, want first ring node %q", got, firstNode)
+	key := "video-1/segment.m4s"
+
+	if HashStringToUint64(key) <= 20 {
+		t.Fatal("invalid test key")
+	}
+
+	if got := findVirtualStorageAddr(key, ring); got != "node-a" {
+		t.Fatalf("expected node-a, got %s", got)
+	}
+}
+
+func TestHashRingExactMatch(t *testing.T) {
+	key := "video-1/segment.m4s"
+	hash := HashStringToUint64(key)
+
+	ring := []virtualNode{
+		{hash: hash - 1, addr: "node-a"},
+		{hash: hash, addr: "node-b"},
+	}
+
+	if got := findVirtualStorageAddr(key, ring); got != "node-b" {
+		t.Fatalf("expected node-b, got %s", got)
 	}
 }
 
@@ -200,31 +211,45 @@ func TestHashRingRemovingNodeMovesOnlyItsKeys(t *testing.T) {
 }
 
 func TestHashRingDistributionAcrossNodes(t *testing.T) {
-	const keyCount = 30_000
+	const keyCount = 100000
 
-	ring := NewNetworkVideoContentService(testStorageNodes)
-	counts := make(map[string]int, len(testStorageNodes))
+	singleRing := make([]virtualNode, 0, len(testStorageNodes))
+
+	for _, addr := range testStorageNodes {
+		singleRing = append(singleRing, virtualNode{hash: HashStringToUint64(addr), addr: addr})
+	}
+
+	sort.Slice(singleRing, func(i, j int) bool {
+		return singleRing[i].hash < singleRing[j].hash
+	})
+
+	service := NewNetworkVideoContentService(testStorageNodes)
+
+	singleCounts := make(map[string]int)
+	virtualCounts := make(map[string]int)
 
 	for i := 0; i < keyCount; i++ {
-		counts[ring.FindStorageAddr(testKey(i))]++
+		key := testKey(i)
+
+		singleCounts[findVirtualStorageAddr(key, singleRing)]++
+		virtualCounts[service.FindStorageAddr(key)]++
 	}
 
-	total := 0
-	for _, node := range testStorageNodes {
-		count := counts[node]
-		total += count
-
-		share := percentage(count, keyCount)
-		t.Logf("%s owns %d/%d keys (%.2f%%)", node, count, keyCount, share)
-
-		// Check that each physical node receives a meaningful share.
-		if share < 5 || share > 60 {
-			t.Errorf("%s owns %.2f%% of keys, outside expected 5%%-60%% range", node, share)
+	singlePeak, virtualPeak := 0, 0
+	for _, addr := range testStorageNodes {
+		singlePeak = max(singlePeak, singleCounts[addr])
+		virtualPeak = max(virtualPeak, virtualCounts[addr])
+		if virtualCounts[addr] == 0 {
+			t.Fatalf("no keys assigned to %s", addr)
 		}
-	}
+		before := float64(singleCounts[addr]) / keyCount * 100
+		after := float64(virtualCounts[addr]) / keyCount * 100
 
-	if total != keyCount {
-		t.Fatalf("distribution accounted for %d keys, want %d", total, keyCount)
+		t.Logf("%s: single=%d (%.2f%%), virtual=%d (%.2f%%)", addr, singleCounts[addr], before, virtualCounts[addr], after)
+	}
+	// Compare this fixed set of addresses and keys, not arbitrary clusters.
+	if virtualPeak >= singlePeak {
+		t.Fatalf("peak load did not improve: single=%d virtual=%d", singlePeak, virtualPeak)
 	}
 }
 
@@ -591,10 +616,7 @@ func TestRemoveNodeMigratesAllFilesBeforePublishingRing(t *testing.T) {
 	const sourceAddress = "node-a:9001"
 	const destinationAddress = "node-b:9002"
 
-	entries := []*proto.FileEntry{
-		{VideoId: "video-a", Filename: "manifest.mpd", Data: []byte("manifest")},
-		{VideoId: "video-a", Filename: "chunk.m4s", Data: []byte("chunk")},
-	}
+	entries := migrationEntriesForOwner(t, sourceAddress, []string{sourceAddress, destinationAddress}, 2)
 	source := &fakeStorageRPCClient{
 		readResponse: &proto.BatchReadResponse{Entries: entries},
 	}
@@ -619,6 +641,9 @@ func TestRemoveNodeMigratesAllFilesBeforePublishingRing(t *testing.T) {
 	if writtenRequests != len(entries) {
 		t.Fatalf("destination did not receive all files: %+v", destination.writeRequests)
 	}
+	if _, exists := service.storageServers[destinationAddress]; !exists {
+		t.Fatal("destination node missing")
+	}
 	if len(service.storageServers) != 1 || len(service.ring) != virtualNodesPerNode || service.ring[0].addr != destinationAddress {
 		t.Fatalf("ring after removal = %v / %v", service.ring, service.storageServers)
 	}
@@ -628,11 +653,7 @@ func TestRemoveNodeFailureKeepsOldRing(t *testing.T) {
 	const sourceAddress = "node-a:9001"
 	const destinationAddress = "node-b:9002"
 
-	migrationEntry := &proto.FileEntry{
-		VideoId:  "video-a",
-		Filename: "manifest.mpd",
-		Data:     []byte("manifest"),
-	}
+	migrationEntry := migrationEntryForOwner(t, sourceAddress, []string{sourceAddress, destinationAddress})
 
 	tests := []struct {
 		name        string
@@ -759,6 +780,12 @@ func TestRemoveNodeValidation(t *testing.T) {
 func migrationEntryForOwner(t *testing.T, owner string, nodes []string) *proto.FileEntry {
 	t.Helper()
 
+	return migrationEntriesForOwner(t, owner, nodes, 1)[0]
+}
+
+func migrationEntriesForOwner(t *testing.T, owner string, nodes []string, count int) []*proto.FileEntry {
+	t.Helper()
+	var entries []*proto.FileEntry
 	ring := NewNetworkVideoContentService(nodes)
 	for i := 0; i < 10_000; i++ {
 		entry := &proto.FileEntry{
@@ -767,7 +794,10 @@ func migrationEntryForOwner(t *testing.T, owner string, nodes []string) *proto.F
 			Data:     []byte("data"),
 		}
 		if ring.FindStorageAddr(entry.VideoId+"/"+entry.Filename) == owner {
-			return entry
+			entries = append(entries, entry)
+			if len(entries) == count {
+				return entries
+			}
 		}
 	}
 

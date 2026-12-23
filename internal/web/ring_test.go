@@ -24,3 +24,33 @@ func TestGenerateVirtualNodes(t *testing.T) {
 		seen[node.hash] = true
 	}
 }
+
+func TestBuildHashRing(t *testing.T) {
+	servers := map[string]struct{}{
+		"node-a": {},
+		"node-b": {},
+		"node-c": {},
+	}
+
+	ring := buildHashRing(servers)
+
+	if len(ring) != 96 {
+		t.Fatalf("expected 96 virtual nodes, got %d", len(ring))
+	}
+
+	counts := make(map[string]int)
+
+	for i, node := range ring {
+		counts[node.addr]++
+
+		if i > 0 && ring[i-1].hash > node.hash {
+			t.Fatal("hash ring is not sorted")
+		}
+	}
+
+	for addr := range servers {
+		if counts[addr] != 32 {
+			t.Fatalf("%s has %d virtual nodes", addr, counts[addr])
+		}
+	}
+}

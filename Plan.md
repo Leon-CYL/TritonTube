@@ -4,7 +4,7 @@
 
 Build a fault-tolerant distributed video storage and streaming system with virtual-node consistent hashing, safe rebalancing, data integrity verification, simple replication, asynchronous transcoding, observability, and AWS deployment.
 
-**Remaining scope:** 37 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
+**Remaining scope:** 33 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
 
 ## Stage 0 — Baseline
 
@@ -35,10 +35,10 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 
 | ID | Task | Status |
 |---|---|---|
-| 2.1 | Define virtual node structure and generate 32 virtual nodes per physical node | ⬜ |
-| 2.2 | Construct a sorted hash ring and implement binary search lookup | ⬜ |
-| 2.3 | Update AddNode() and RemoveNode() to support virtual-node migration | ⬜ |
-| 2.4 | Verify deterministic placement and storage distribution | ⬜ |
+| 2.1 | Define virtual node structure and generate 32 virtual nodes per physical node | ✅ |
+| 2.2 | Construct a sorted hash ring and implement binary search lookup | ✅ |
+| 2.3 | Update AddNode() and RemoveNode() to support virtual-node migration | ✅ |
+| 2.4 | Verify deterministic placement and storage distribution | ✅ |
 
 **Scope:** Reuse stable storage node addresses as identifiers. Do not enable concurrent rebalancing until Stage 3 is complete.
 
@@ -158,7 +158,7 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 |---|---|---|
 | 0 | Baseline | ✅ |
 | 1 | Critical Correctness Fixes | ✅ |
-| 2 | Virtual-Node Consistent Hashing | ⬜ |
+| 2 | Virtual-Node Consistent Hashing | ✅ |
 | 3 | Migration Synchronization | ⬜ |
 | 4 | Persist Cluster Membership in etcd | ⬜ |
 | 5 | Reuse gRPC Connections | ⬜ |
