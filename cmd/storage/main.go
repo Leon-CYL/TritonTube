@@ -10,7 +10,9 @@ import (
 	"os/signal"
 	"strconv"
 	"syscall"
+	"time"
 	"tritontube/internal/proto"
+	"tritontube/internal/shutdown"
 	"tritontube/internal/storage"
 
 	"google.golang.org/grpc"
@@ -63,15 +65,20 @@ func run() error {
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
-	go func() {
-		<-signalCtx.Done()
-		fmt.Println("Stopping storage server...")
-		grpcServer.GracefulStop()
-	}()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- grpcServer.Serve(lis) }()
+	fmt.Printf("Storage server %s is running...\n", lis.Addr())
 
-	fmt.Printf("Storage server %s is running...\n", *host+":"+strconv.Itoa(*port))
-	if err := grpcServer.Serve(lis); err != nil {
-		return fmt.Errorf("serve: %w", err)
+	select {
+	case <-signalCtx.Done():
+		fmt.Println("Stopping storage server...")
+	case err = <-serveErr:
+	}
+	stopSignals()
+	shutdown.StopGRPC(grpcServer, 30*time.Second)
+
+	if err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+		return fmt.Errorf("serve gRPC: %w", err)
 	}
 	return nil
 }

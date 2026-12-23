@@ -90,6 +90,7 @@ services:
     restart: unless-stopped
 
   storage1:
+    stop_grace_period: 40s
     build:
       context: .
       dockerfile: Dockerfile.storage
@@ -107,6 +108,7 @@ services:
     restart: unless-stopped
 
   storage2:
+    stop_grace_period: 40s
     build:
       context: .
       dockerfile: Dockerfile.storage
@@ -124,6 +126,7 @@ services:
     restart: unless-stopped
 
   storage3:
+    stop_grace_period: 40s
     build:
       context: .
       dockerfile: Dockerfile.storage
@@ -141,6 +144,7 @@ services:
     restart: unless-stopped
 
   web:
+    stop_grace_period: 4m
     build:
       context: .
       dockerfile: Dockerfile.web

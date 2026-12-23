@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 	"time"
 	"tritontube/internal/proto"
+	"tritontube/internal/shutdown"
 	"tritontube/internal/web"
 
 	"github.com/redis/go-redis/v9"
@@ -83,6 +85,8 @@ func run() error {
 
 	var contentService web.VideoContentService
 	var grpcServer *grpc.Server
+	var adminLis net.Listener
+	serveErrs := make(chan error, 2)
 	fmt.Println("Creating content service of type", contentServiceType, "with options", contentServiceOptions)
 	switch contentServiceType {
 	case "nw":
@@ -97,18 +101,11 @@ func run() error {
 		grpcServer = grpc.NewServer()
 		proto.RegisterVideoContentAdminServiceServer(grpcServer, networkService)
 
-		lis, err := net.Listen("tcp", nodes[0])
+		adminLis, err = net.Listen("tcp", nodes[0])
 		if err != nil {
 			return fmt.Errorf("listen for admin gRPC on %s: %w", nodes[0], err)
 		}
-		defer lis.Close()
-		fmt.Printf("Admin server %s is running...\n", nodes[0])
-
-		go func() {
-			if err := grpcServer.Serve(lis); err != nil {
-				fmt.Fprintln(os.Stderr, "admin gRPC server:", err)
-			}
-		}()
+		defer adminLis.Close()
 
 		contentService = networkService
 		if os.Getenv("REDIS_CACHE_ENABLED") != "false" {
@@ -140,27 +137,45 @@ func run() error {
 
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-	shutdownDone := make(chan struct{})
 
-	go func() {
-		<-signalCtx.Done()
-		defer close(shutdownDone)
+	go func() { serveErrs <- grpcServer.Serve(adminLis) }()
+	go func() { serveErrs <- server.Start(lis) }()
+	fmt.Printf("Admin server %s is running...\n", adminLis.Addr())
+	fmt.Printf("Starting web server on %s\n", listenAddr)
+
+	var serveErr error
+	select {
+	case <-signalCtx.Done():
 		fmt.Println("Stopping web and admin servers...")
+	case serveErr = <-serveErrs:
+	}
+	stopSignals()
 
-		if err := server.Shutdown(context.Background()); err != nil {
-			fmt.Fprintln(os.Stderr, "HTTP shutdown:", err)
-		}
-
-		grpcServer.GracefulStop()
+	grpcDone := make(chan struct{})
+	go func() {
+		defer close(grpcDone)
+		shutdown.StopGRPC(grpcServer, 30*time.Second)
 	}()
 
-	fmt.Println("Starting web server on", listenAddr)
-	err = server.Start(lis)
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("serve HTTP: %w", err)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("HTTP shutdown failed: %v", err)
+		if err := server.ForceClose(); err != nil {
+			log.Printf("HTTP force close failed: %v", err)
+		}
 	}
-	if signalCtx.Err() != nil {
-		<-shutdownDone
+
+	// Failed uploads may still need storage and metadata after a forced close.
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cleanupCancel()
+	if err := server.WaitForHandlers(cleanupCtx); err != nil {
+		log.Printf("Request cleanup timed out: %v", err)
+	}
+	<-grpcDone
+
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) && !errors.Is(serveErr, grpc.ErrServerStopped) {
+		return serveErr
 	}
 	return nil
 }

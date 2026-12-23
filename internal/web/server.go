@@ -41,6 +41,10 @@ type server struct {
 	ffmpegSlots chan struct{}
 	mux         *http.ServeMux
 	httpServer  *http.Server
+
+	requestMu sync.Mutex
+	requestWG sync.WaitGroup
+	draining  bool
 }
 
 type VideoData struct {
@@ -69,7 +73,7 @@ func NewServer(
 	mux.HandleFunc("/content/", s.handleVideoContent)
 	mux.HandleFunc("/", s.handleIndex)
 	s.httpServer = &http.Server{
-		Handler: mux,
+		Handler: s.trackRequests(mux),
 	}
 	return s
 }
@@ -78,8 +82,45 @@ func (s *server) Start(lis net.Listener) error {
 	return s.httpServer.Serve(lis)
 }
 
+func (s *server) trackRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.requestMu.Lock()
+		if s.draining {
+			s.requestMu.Unlock()
+			http.Error(w, "Server is shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		s.requestWG.Add(1)
+		s.requestMu.Unlock()
+		defer s.requestWG.Done()
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *server) Shutdown(ctx context.Context) error {
+	s.requestMu.Lock()
+	s.draining = true
+	s.requestMu.Unlock()
 	return s.httpServer.Shutdown(ctx)
+}
+
+func (s *server) ForceClose() error {
+	return s.httpServer.Close()
+}
+
+// WaitForHandlers runs after Shutdown has stopped new handler registrations.
+func (s *server) WaitForHandlers(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.requestWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func grpcToHTTPStatus(err error) int {

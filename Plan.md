@@ -89,7 +89,7 @@ Transform TritonTube into a fault-tolerant distributed video storage and streami
 | 6.3 | Clean up orphaned segments from failed uploads | ⬜ |
 | 6.5 | Correct HTTP and gRPC error codes | ✅ |
 | 6.7 | Improve Redis cache consistency | ⬜ |
-| 6.9 | Review graceful shutdown and resource cleanup | ⬜ |
+| 6.9 | Review graceful shutdown and resource cleanup | ✅ |
 
 ## Stage 7 — CRC32C Data Integrity Verification
 
