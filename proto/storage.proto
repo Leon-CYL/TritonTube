@@ -12,6 +12,7 @@ service VideoContentStorageService {
     // ListFiles returns file identifiers and sizes without loading file contents. It lets
     // migration discover files before transferring them in bounded batches.
     rpc ListFiles(BatchReadRequest) returns (BatchReadResponse);
+    rpc DeleteVideo(DeleteVideoRequest) returns (DeleteVideoResponse);
 }
 
 message WriteRequest {
@@ -55,3 +56,9 @@ message BatchReadRequest {
 message BatchReadResponse {
     repeated FileEntry entries = 1;
 }
+
+message DeleteVideoRequest {
+    string videoId = 1;
+}
+
+message DeleteVideoResponse {}

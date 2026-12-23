@@ -76,6 +76,10 @@ type blockedUpload struct {
 	started chan struct{}
 }
 
+func (b blockedUpload) DeleteVideo(ctx context.Context, _ string) error {
+	return ctx.Err()
+}
+
 func (b blockedUpload) WriteBatch(ctx context.Context, files []ContentFile) (int, error) {
 	b.started <- struct{}{}
 	<-ctx.Done()
@@ -147,7 +151,7 @@ func TestRequestCancellationStopsTranscoding(t *testing.T) {
 	defer cancel()
 	req := uploadRequest(t, ctx, "clip", nil)
 	metadata := &uploadReservation{}
-	s := NewServer(metadata, nil)
+	s := NewServer(metadata, &recordingContentService{})
 	done := make(chan struct{})
 	go func() { defer close(done); s.handleUpload(httptest.NewRecorder(), req) }()
 	deadline := time.Now().Add(3 * time.Second)

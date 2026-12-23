@@ -19,11 +19,12 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	VideoContentStorageService_WriteFile_FullMethodName  = "/tritontube.VideoContentStorageService/WriteFile"
-	VideoContentStorageService_WriteFiles_FullMethodName = "/tritontube.VideoContentStorageService/WriteFiles"
-	VideoContentStorageService_ReadFile_FullMethodName   = "/tritontube.VideoContentStorageService/ReadFile"
-	VideoContentStorageService_ReadFiles_FullMethodName  = "/tritontube.VideoContentStorageService/ReadFiles"
-	VideoContentStorageService_ListFiles_FullMethodName  = "/tritontube.VideoContentStorageService/ListFiles"
+	VideoContentStorageService_WriteFile_FullMethodName   = "/tritontube.VideoContentStorageService/WriteFile"
+	VideoContentStorageService_WriteFiles_FullMethodName  = "/tritontube.VideoContentStorageService/WriteFiles"
+	VideoContentStorageService_ReadFile_FullMethodName    = "/tritontube.VideoContentStorageService/ReadFile"
+	VideoContentStorageService_ReadFiles_FullMethodName   = "/tritontube.VideoContentStorageService/ReadFiles"
+	VideoContentStorageService_ListFiles_FullMethodName   = "/tritontube.VideoContentStorageService/ListFiles"
+	VideoContentStorageService_DeleteVideo_FullMethodName = "/tritontube.VideoContentStorageService/DeleteVideo"
 )
 
 // VideoContentStorageServiceClient is the client API for VideoContentStorageService service.
@@ -37,6 +38,7 @@ type VideoContentStorageServiceClient interface {
 	// ListFiles returns file identifiers and sizes without loading file contents. It lets
 	// migration discover files before transferring them in bounded batches.
 	ListFiles(ctx context.Context, in *BatchReadRequest, opts ...grpc.CallOption) (*BatchReadResponse, error)
+	DeleteVideo(ctx context.Context, in *DeleteVideoRequest, opts ...grpc.CallOption) (*DeleteVideoResponse, error)
 }
 
 type videoContentStorageServiceClient struct {
@@ -97,6 +99,16 @@ func (c *videoContentStorageServiceClient) ListFiles(ctx context.Context, in *Ba
 	return out, nil
 }
 
+func (c *videoContentStorageServiceClient) DeleteVideo(ctx context.Context, in *DeleteVideoRequest, opts ...grpc.CallOption) (*DeleteVideoResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteVideoResponse)
+	err := c.cc.Invoke(ctx, VideoContentStorageService_DeleteVideo_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // VideoContentStorageServiceServer is the server API for VideoContentStorageService service.
 // All implementations must embed UnimplementedVideoContentStorageServiceServer
 // for forward compatibility.
@@ -108,6 +120,7 @@ type VideoContentStorageServiceServer interface {
 	// ListFiles returns file identifiers and sizes without loading file contents. It lets
 	// migration discover files before transferring them in bounded batches.
 	ListFiles(context.Context, *BatchReadRequest) (*BatchReadResponse, error)
+	DeleteVideo(context.Context, *DeleteVideoRequest) (*DeleteVideoResponse, error)
 	mustEmbedUnimplementedVideoContentStorageServiceServer()
 }
 
@@ -132,6 +145,9 @@ func (UnimplementedVideoContentStorageServiceServer) ReadFiles(context.Context, 
 }
 func (UnimplementedVideoContentStorageServiceServer) ListFiles(context.Context, *BatchReadRequest) (*BatchReadResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListFiles not implemented")
+}
+func (UnimplementedVideoContentStorageServiceServer) DeleteVideo(context.Context, *DeleteVideoRequest) (*DeleteVideoResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteVideo not implemented")
 }
 func (UnimplementedVideoContentStorageServiceServer) mustEmbedUnimplementedVideoContentStorageServiceServer() {
 }
@@ -245,6 +261,24 @@ func _VideoContentStorageService_ListFiles_Handler(srv interface{}, ctx context.
 	return interceptor(ctx, in, info, handler)
 }
 
+func _VideoContentStorageService_DeleteVideo_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteVideoRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VideoContentStorageServiceServer).DeleteVideo(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VideoContentStorageService_DeleteVideo_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VideoContentStorageServiceServer).DeleteVideo(ctx, req.(*DeleteVideoRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // VideoContentStorageService_ServiceDesc is the grpc.ServiceDesc for VideoContentStorageService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -271,6 +305,10 @@ var VideoContentStorageService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListFiles",
 			Handler:    _VideoContentStorageService_ListFiles_Handler,
+		},
+		{
+			MethodName: "DeleteVideo",
+			Handler:    _VideoContentStorageService_DeleteVideo_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

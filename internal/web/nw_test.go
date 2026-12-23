@@ -250,6 +250,10 @@ type fakeStorageRPCClient struct {
 	writeRequests []*proto.BatchWriteRequest
 }
 
+func (client *fakeStorageRPCClient) DeleteVideo(ctx context.Context, _ *proto.DeleteVideoRequest, _ ...grpc.CallOption) (*proto.DeleteVideoResponse, error) {
+	return &proto.DeleteVideoResponse{}, ctx.Err()
+}
+
 func (client *fakeStorageRPCClient) ListFiles(
 	context.Context,
 	*proto.BatchReadRequest,

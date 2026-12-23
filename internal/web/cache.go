@@ -113,3 +113,7 @@ func (c *CachedContentService) Stats() CacheStats {
 		HitRate: hitRate,
 	}
 }
+
+func (c *CachedContentService) DeleteVideo(ctx context.Context, videoID string) error {
+    return c.next.DeleteVideo(ctx, videoID)
+}

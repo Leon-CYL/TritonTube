@@ -49,6 +49,7 @@ type storageRPCClient interface {
 	WriteFile(context.Context, *proto.WriteRequest, ...grpc.CallOption) (*proto.WriteResponse, error)
 	ReadFiles(context.Context, *proto.BatchReadRequest, ...grpc.CallOption) (*proto.BatchReadResponse, error)
 	WriteFiles(context.Context, *proto.BatchWriteRequest, ...grpc.CallOption) (*proto.BatchWriteResponse, error)
+	DeleteVideo(context.Context, *proto.DeleteVideoRequest, ...grpc.CallOption) (*proto.DeleteVideoResponse, error)
 }
 
 const storageBatchSize = 4
@@ -244,6 +245,61 @@ func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []Co
 	}
 	return written, nil
 }
+
+func (ns *NetworkVideoContentService) DeleteVideo(ctx context.Context, videoID string) error {
+
+    // Prevent membership changes during cleanup.
+    select {
+    case ns.membershipSlot <- struct{}{}:
+        defer func() {
+            <-ns.membershipSlot
+        }()
+    case <-ctx.Done():
+        return ctx.Err()
+    }
+
+    ns.mu.RLock()
+
+    addresses := make([]string, 0, len(ns.storageServers))
+
+    for _, addr := range ns.storageServers {
+        addresses = append(addresses, addr)
+    }
+
+    ns.mu.RUnlock()
+
+    var result error
+
+    for _, addr := range addresses {
+        client, closeClient, err := ns.dialNode(ctx, addr)
+
+        if err != nil {
+            result = errors.Join(result, fmt.Errorf("connect to %s: %w", addr, err))
+            continue
+        }
+
+        rpcCtx, cancel := context.WithTimeout(ctx, storageWriteTimeout)
+
+        _, err = client.DeleteVideo(
+            rpcCtx,
+            &proto.DeleteVideoRequest{
+                VideoId: videoID,
+            },
+        )
+
+        cancel()
+        closeClient()
+
+        if err != nil {
+            result = errors.Join(result, fmt.Errorf("cleanup on %s: %w", addr, err))
+        }
+    }
+
+    return result
+}
+
+
+// Admin Logic
 
 func (ns *NetworkVideoContentService) AddNode(ctx context.Context, req *proto.AddNodeRequest) (*proto.AddNodeResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, migrationTimeout)

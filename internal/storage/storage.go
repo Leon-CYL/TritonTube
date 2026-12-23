@@ -268,6 +268,30 @@ func (ss *StorageServer) ListFiles(ctx context.Context, req *proto.BatchReadRequ
 	return &proto.BatchReadResponse{Entries: entries}, nil
 }
 
+func (ss *StorageServer) DeleteVideo(ctx context.Context, req *proto.DeleteVideoRequest) (*proto.DeleteVideoResponse, error) {
+
+    if err := ctx.Err(); err != nil {
+        return nil, err
+    }
+
+    videoID := req.GetVideoId()
+
+    if videoID == "" || videoID == "." || videoID == ".." ||
+        strings.ContainsAny(videoID, `/\`) ||
+        strings.ContainsRune(videoID, 0) {
+
+        return nil, fmt.Errorf("invalid video ID")
+    }
+
+    videoPath := filepath.Join(ss.basePath, videoID)
+
+    if err := os.RemoveAll(videoPath); err != nil {
+        return nil, err
+    }
+
+    return &proto.DeleteVideoResponse{}, nil
+}
+
 func (ss *StorageServer) filePath(videoID, filename string) (string, error) {
 	if videoID == "" || filename == "" {
 		return "", fmt.Errorf("video ID and filename must not be empty")

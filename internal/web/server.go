@@ -179,32 +179,35 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(
-			// Record failure even when the client disconnects.
-			context.WithoutCancel(r.Context()),
-			metadataTimeout,
-		)
-		defer cancel()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), metadataTimeout)
 
-		if err := s.metadataService.FailUpload(
+		err := s.metadataService.FailUpload(
 			ctx,
 			videoId,
 			revision,
-		); err != nil {
-			log.Printf(
-				"Failed to update upload status: %v",
-				err,
-			)
+		)
+
+		cancel()
+
+		if err != nil {
+			log.Printf("Failed to update upload status: %v", err)
+			return
 		}
+
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+		defer cancelCleanup()
+
+		if err := s.contentService.DeleteVideo(cleanupCtx, videoId); err != nil {
+			log.Printf("Cleanup incomplete for video %s: %v", videoId, err)
+			return
+		}
+
+		log.Printf("Deleted segments from failed upload: %s", videoId)
 	}()
 
 	uploadDir, err := os.MkdirTemp("", "tritontube-upload-*")
 	if err != nil {
-		http.Error(
-			w,
-			"Unable to create upload directory",
-			http.StatusInternalServerError,
-		)
+		http.Error(w, "Unable to create upload directory", http.StatusInternalServerError)
 		return
 	}
 

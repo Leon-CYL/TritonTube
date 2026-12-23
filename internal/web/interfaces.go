@@ -37,4 +37,5 @@ type VideoContentService interface {
 	Read(ctx context.Context, videoId string, filename string) ([]byte, error)
 	Write(ctx context.Context, videoId string, filename string, data []byte) error
 	WriteBatch(ctx context.Context, files []ContentFile) (int, error)
+	DeleteVideo(ctx context.Context, videoID string) error
 }

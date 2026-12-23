@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -13,6 +14,20 @@ type recordingContentService struct {
 	mu         sync.Mutex
 	files      map[string][]byte
 	batchSizes []int
+}
+
+func (service *recordingContentService) DeleteVideo(ctx context.Context, videoID string) error {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for key := range service.files {
+		if strings.HasPrefix(key, videoID+"/") {
+			delete(service.files, key)
+		}
+	}
+	return nil
 }
 
 func (service *recordingContentService) Read(context.Context, string, string) ([]byte, error) {

@@ -2,8 +2,10 @@
 
 all: proto
 
+GO_BIN = $(or $(shell go env GOBIN),$(firstword $(subst :, ,$(shell go env GOPATH)))/bin)
+
 proto:
-	protoc --go_out=. --go-grpc_out=. proto/*.proto
+	PATH="$$PATH:$(GO_BIN)" protoc --go_out=. --go-grpc_out=. proto/*.proto
 
 test:
 	go test ./...
