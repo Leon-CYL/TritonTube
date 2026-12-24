@@ -10,7 +10,11 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-const metadataTimeout = 5 * time.Second
+const (
+	videoMetadataPrefix  = "/tritontube/videos/"
+	clusterMembershipKey = "/tritontube/cluster/membership"
+	metadataTimeout      = 5 * time.Second
+)
 
 type EtcdVideoMetadataService struct {
 	etcdClient *clientv3.Client
@@ -35,6 +39,10 @@ func NewEtcdVideoMetadataService(nodes []string) (*EtcdVideoMetadataService, err
 	}, nil
 }
 
+func videoMetadataKey(videoID string) string {
+	return videoMetadataPrefix + videoID
+}
+
 func (es *EtcdVideoMetadataService) Close() error {
 	return es.etcdClient.Close()
 }
@@ -42,7 +50,7 @@ func (es *EtcdVideoMetadataService) Close() error {
 func (es *EtcdVideoMetadataService) Read(ctx context.Context, videoId string) (*VideoMetadata, error) {
 	ctx, cancel := context.WithTimeout(ctx, metadataTimeout)
 	defer cancel()
-	res, err := es.etcdClient.Get(ctx, videoId)
+	res, err := es.etcdClient.Get(ctx, videoMetadataKey(videoId))
 
 	if err != nil {
 		fmt.Printf("Read Error: %v\n", err)
@@ -77,14 +85,15 @@ func (es *EtcdVideoMetadataService) BeginUpload(ctx context.Context, videoID str
 		return 0, err
 	}
 
+	key := videoMetadataKey(videoID)
 	response, err := es.etcdClient.Txn(ctx).
 		If(
 			clientv3.Compare(
-				clientv3.Version(videoID), "=", 0,
+				clientv3.Version(key), "=", 0,
 			),
 		).
 		Then(
-			clientv3.OpPut(videoID, string(value)),
+			clientv3.OpPut(key, string(value)),
 		).
 		Commit()
 
@@ -114,16 +123,17 @@ func (es *EtcdVideoMetadataService) CompleteUpload(ctx context.Context, videoID 
 		return err
 	}
 
+	key := videoMetadataKey(videoID)
 	response, err := es.etcdClient.Txn(ctx).
 		If(
 			clientv3.Compare(
-				clientv3.ModRevision(videoID),
+				clientv3.ModRevision(key),
 				"=",
 				revision,
 			),
 		).
 		Then(
-			clientv3.OpPut(videoID, string(value)),
+			clientv3.OpPut(key, string(value)),
 		).
 		Commit()
 
@@ -151,16 +161,17 @@ func (es *EtcdVideoMetadataService) FailUpload(ctx context.Context, videoID stri
 		return err
 	}
 
+	key := videoMetadataKey(videoID)
 	response, err := es.etcdClient.Txn(ctx).
 		If(
 			clientv3.Compare(
-				clientv3.ModRevision(videoID),
+				clientv3.ModRevision(key),
 				"=",
 				revision,
 			),
 		).
 		Then(
-			clientv3.OpPut(videoID, string(value)),
+			clientv3.OpPut(key, string(value)),
 		).
 		Commit()
 
@@ -178,7 +189,7 @@ func (es *EtcdVideoMetadataService) FailUpload(ctx context.Context, videoID stri
 func (es *EtcdVideoMetadataService) List(ctx context.Context) ([]VideoMetadata, error) {
 	ctx, cancel := context.WithTimeout(ctx, metadataTimeout)
 	defer cancel()
-	res, err := es.etcdClient.Get(ctx, "", clientv3.WithPrefix())
+	res, err := es.etcdClient.Get(ctx, videoMetadataPrefix, clientv3.WithPrefix())
 
 	if err != nil {
 		fmt.Printf("Create Error: %v\n", err)

@@ -4,7 +4,7 @@
 
 Build a fault-tolerant distributed video storage and streaming system with virtual-node consistent hashing, safe rebalancing, data integrity verification, simple replication, asynchronous transcoding, observability, and AWS deployment.
 
-**Remaining scope:** 33 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
+**Remaining scope:** 31 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
 
 ## Stage 0 — Baseline
 
@@ -46,10 +46,10 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 
 | ID | Task | Status |
 |---|---|---|
-| 3.1 | Use RWMutex to block new reads and writes during membership changes and wait for ongoing operations | ⬜ |
-| 3.2 | Copy and validate data, publish membership only on success, then clean up obsolete files | ⬜ |
+| 3.1 | Use RWMutex to block new reads and writes during membership changes and wait for ongoing operations | ✅ |
+| 3.2 | Copy and validate data, publish membership only on success, and track obsolete files for cleanup | ✅ |
 
-**Scope:** Hold the migration write lock through copying, membership publication, and cleanup; ordinary I/O holds the read lock. A failed migration must retain the previous membership and its data. Reads and writes are temporarily unavailable during migration.
+**Scope:** Ordinary I/O holds the read lock. Membership changes hold the write lock while copying files and publishing the new ring. A failed migration retains the previous membership and its data. Automatic cleanup stays disabled until Stage 4 persists membership in etcd.
 
 ## Stage 4 — Persist Cluster Membership in etcd
 
@@ -159,7 +159,7 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 | 0 | Baseline | ✅ |
 | 1 | Critical Correctness Fixes | ✅ |
 | 2 | Virtual-Node Consistent Hashing | ✅ |
-| 3 | Migration Synchronization | ⬜ |
+| 3 | Migration Synchronization | ✅ |
 | 4 | Persist Cluster Membership in etcd | ⬜ |
 | 5 | Reuse gRPC Connections | ⬜ |
 | 6 | Remaining Correctness and Resource Management Fixes | ✅ |
