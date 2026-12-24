@@ -36,12 +36,19 @@ const (
 // NetworkVideoContentService implements VideoContentService using a network of nodes.
 type NetworkVideoContentService struct {
 	proto.UnimplementedVideoContentAdminServiceServer
-	mu             sync.RWMutex
-	membershipMu   sync.RWMutex
-	ring           []virtualNode
-	storageServers map[string]struct{}
+	mu                  sync.RWMutex
+	membershipMu        sync.RWMutex
+	membershipStore     MembershipStore
+	membershipUncertain bool
+	ring                []virtualNode
+	storageServers      map[string]struct{}
 
 	dialStorageNode func(string) (storageRPCClient, func() error, error)
+}
+
+// SetMembershipStore must be called before serving requests.
+func (ns *NetworkVideoContentService) SetMembershipStore(store MembershipStore) {
+	ns.membershipStore = store
 }
 
 type storageRPCClient interface {
@@ -95,6 +102,9 @@ func (ns *NetworkVideoContentService) FindStorageAddr(key string) string {
 func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, filename string) ([]byte, error) {
 	ns.membershipMu.RLock()
 	defer ns.membershipMu.RUnlock()
+	if ns.membershipUncertain {
+		return nil, status.Error(codes.Unavailable, "cluster membership uncertain")
+	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -205,6 +215,9 @@ func migrationEntrySize(entry *proto.FileEntry) (int, error) {
 func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []ContentFile) (int, error) {
 	ns.membershipMu.RLock()
 	defer ns.membershipMu.RUnlock()
+	if ns.membershipUncertain {
+		return 0, status.Error(codes.Unavailable, "cluster membership uncertain")
+	}
 
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -263,6 +276,9 @@ func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []Co
 func (ns *NetworkVideoContentService) DeleteVideo(ctx context.Context, videoID string) error {
 	ns.membershipMu.RLock()
 	defer ns.membershipMu.RUnlock()
+	if ns.membershipUncertain {
+		return status.Error(codes.Unavailable, "cluster membership uncertain")
+	}
 
 	if err := ctx.Err(); err != nil {
 		return err
@@ -331,6 +347,9 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr string, adding bool) (int, error) {
 	ns.membershipMu.Lock()
 	defer ns.membershipMu.Unlock()
+	if ns.membershipUncertain {
+		return 0, status.Error(codes.Unavailable, "cluster membership uncertain")
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, migrationTimeout)
 	defer cancel()
@@ -400,15 +419,30 @@ func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr
 		}
 	}
 
-	ns.mu.Lock()
 	if err := ctx.Err(); err != nil {
-		ns.mu.Unlock()
 		return total, err
 	}
+	// Once durable, the new ring must be published even if the caller disconnects.
+	if ns.membershipStore != nil {
+		current := membershipAddresses(currentServers)
+		proposed := membershipAddresses(proposedServers)
+		if err := ns.membershipStore.SaveMembership(context.WithoutCancel(ctx), current, proposed); err != nil {
+			ns.membershipUncertain = true
+			log.Printf("Membership persistence failed: %v", err)
+			return total, status.Error(codes.Unavailable, "membership could not be confirmed; restart required")
+		}
+	}
+	ns.mu.Lock()
 	ns.ring, ns.storageServers = proposedRing, proposedServers
 	ns.mu.Unlock()
 
-	// TODO Stage 4: persist membership before enabling obsolete file cleanup.
+	if ns.membershipStore != nil {
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancelCleanup()
+		if err := ns.cleanupObsoleteFiles(cleanupCtx, obsolete); err != nil {
+			log.Printf("Migration committed, but cleanup failed: %v", err)
+		}
+	}
 	return total, nil
 }
 
@@ -733,19 +767,18 @@ func (ns *NetworkVideoContentService) dialNode(ctx context.Context, address stri
 }
 
 func (ns *NetworkVideoContentService) ListNodes(ctx context.Context, req *proto.ListNodesRequest) (*proto.ListNodesResponse, error) {
+	ns.membershipMu.RLock()
+	defer ns.membershipMu.RUnlock()
+	if ns.membershipUncertain {
+		return nil, status.Error(codes.Unavailable, "cluster membership uncertain")
+	}
+
 	if err := ctx.Err(); err != nil {
 		return nil, adminError(err)
 	}
 	ns.mu.RLock()
 	defer ns.mu.RUnlock()
 
-	nodes := make([]string, 0, len(ns.storageServers))
-
-	for addr := range ns.storageServers {
-		nodes = append(nodes, addr)
-	}
-
-	sort.Strings(nodes)
-
+	nodes := membershipAddresses(ns.storageServers)
 	return &proto.ListNodesResponse{Nodes: nodes}, nil
 }

@@ -110,6 +110,7 @@ func run() error {
 		}
 
 		networkService := web.NewNetworkVideoContentService(addresses)
+		networkService.SetMembershipStore(etcdService)
 
 		grpcServer = grpc.NewServer()
 		proto.RegisterVideoContentAdminServiceServer(grpcServer, networkService)
