@@ -112,6 +112,12 @@ func run() error {
 		networkService := web.NewNetworkVideoContentService(addresses)
 		networkService.SetMembershipStore(etcdService)
 
+		defer func() {
+			if err := networkService.Close(); err != nil {
+				log.Printf("Failed to close storage connections: %v", err)
+			}
+		}()
+
 		grpcServer = grpc.NewServer()
 		proto.RegisterVideoContentAdminServiceServer(grpcServer, networkService)
 

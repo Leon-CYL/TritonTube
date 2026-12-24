@@ -210,3 +210,92 @@ FFmpeg decoded the HTTP manifest and streams on each pass. Both decoded
 streams had identical SHA-256 hashes across all three passes. Redis was
 disabled and recorded zero hits and zero misses. The nine copies on storage4
 remained after removal because obsolete file cleanup is deferred to Stage 3.
+
+# Stages 4 and 5 — Persistent membership and gRPC connection reuse
+
+2026-12-24 • One local run • Working tree at `0809298` including uncommitted
+connection cleanup and shutdown changes.
+
+| ID | Benchmark | Result |
+|---|---|---|
+| B1 | Four sequential uploads | 209.009 s total, 201.279 s FFmpeg, 5.562 s storage |
+| B2 | Segment retrieval, cache disabled | 1,028.73 req/s, p50 0.919 ms, p99 2.029 ms, 0 failures |
+| B3 | Segment retrieval, cold Docker Redis | 208.55 req/s, p50 3.858 ms, p99 14.594 ms, 0 failures, 93.87% hits (9,387/10,000) |
+| B4 | Add storage node | 301 files, 1,445.506 ms operation |
+| B5 | Remove storage node | 301 files, 1,316.246 ms operation |
+| B6 | Consistent hashing, three nodes | 1,394 files, 326,039,540 bytes. Max/mean 1.31× by files and 1.31× by bytes |
+| B7 | Host process utilization | Peak 394.2% CPU and 801.2 MiB RSS, excluding Docker Redis |
+
+## Comparison with the multithread baseline
+
+| Metric | Multithread baseline | Through Stage 5 | Change |
+|---|---:|---:|---:|
+| Uncached throughput | 603.87 req/s | 1,028.73 req/s | 70.4% higher |
+| Uncached p50 latency | 1.493 ms | 0.919 ms | 38.4% lower |
+| Uncached p99 latency | 3.381 ms | 2.029 ms | 40.0% lower |
+| Storage write time | 5.637 s | 5.562 s | 1.3% lower |
+| Add node latency | 2,912.009 ms | 1,445.506 ms | 50.4% lower |
+| Remove node latency | 3,259.202 ms | 1,316.246 ms | 59.6% lower |
+
+These results cover Stages 2–5. Each membership change moved 301 files in
+the Stage 5 run versus 712 in the baseline. To isolate gRPC connection reuse,
+Stage 11.2 should compare the Stage 5 build against `stage-4-membership`
+with identical workloads and Redis disabled.
+
+Cached requests were slower than uncached requests
+despite 9,387 hits. Redis version and deployment changed from the previous
+baseline, and this run did not isolate the cause of the slowdown.
+
+## Upload breakdown
+
+| Input under `data/` | DASH files | Total (ms) | FFmpeg (ms) | Storage (ms) |
+|---|---:|---:|---:|---:|
+| Lec01-Part1.mp4 | 475 | 38,439.235 | 35,914.022 | 1,865.286 |
+| Lec01-Part2.mp4 | 376 | 28,254.535 | 26,465.321 | 1,352.359 |
+| Lec01-Part3.mp4 | 398 | 104,122.347 | 101,598.415 | 1,799.343 |
+| Lec01-Part4.mp4 | 145 | 38,192.928 | 37,300.955 | 544.823 |
+
+All four uploads returned HTTP 303. Total time covers the HTTP handler.
+FFmpeg queue wait totaled 0.017 ms and is excluded from transcoding time.
+
+## Storage distribution and migration
+
+| Loopback port | Initial files | Initial bytes | Files after add | Bytes after add |
+|---|---:|---:|---:|---:|
+| 18090 | 608 | 141,929,652 | 466 | 109,602,296 |
+| 18091 | 442 | 107,388,123 | 316 | 75,603,401 |
+| 18092 | 344 | 76,721,765 | 311 | 70,339,522 |
+| 18093 | — | — | 301 | 70,494,321 |
+
+The server timed each operation through membership persistence and cleanup.
+Summed worker read/write times were 337.280/8,812.998 ms for addition and
+201.944/9,102.605 ms for removal. Workers overlap, so these sums cannot be
+compared with elapsed transfer time in earlier runs.
+
+etcd recorded four addresses after addition and three after removal.
+SHA-256 checks matched all 1,394 files after each operation, with no duplicate
+paths. Removal restored every file to its original node and left port 18093 empty.
+
+## Resource samples
+
+| Phase | Samples | Mean CPU | Peak CPU | Mean RSS (MiB) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|
+| Upload | 772 | 319.3% | 394.2% | 458.9 | 801.2 |
+| Cache off | 40 | 159.8% | 186.8% | 470.0 | 496.5 |
+| Cache on | 178 | 39.2% | 47.3% | 103.9 | 154.1 |
+| Add node | 6 | 35.1% | 49.3% | 214.7 | 279.0 |
+| Remove node | 5 | 35.2% | 51.0% | 310.0 | 333.3 |
+
+Host samples roughly every 270 ms covered web, FFmpeg, four storage processes
+and etcd. One core equals 100%. The load client and Docker Redis were excluded.
+Short migration phases may miss peaks.
+
+## Workload and environment
+
+macOS arm64, Go 1.27.3, FFmpeg 7.1.1, etcd 3.6.2 and Redis 8.12.2 in Docker.
+The web and storage processes restarted between modes with the same files.
+Redis began empty with zero hits and misses. The OS file cache remained intact.
+`benchmarks/read_segments.py` replayed 10,000 requests per mode with seed 42,
+the same 80/20 access pattern and one request in flight. It checked status and
+body length and used nearest-rank percentiles. This measures sequential playback
+requests rather than peak concurrent capacity.

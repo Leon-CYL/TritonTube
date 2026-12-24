@@ -4,7 +4,7 @@
 
 Build a fault-tolerant distributed video storage and streaming system with virtual-node consistent hashing, safe rebalancing, data integrity verification, simple replication, asynchronous transcoding, observability, and AWS deployment.
 
-**Remaining scope:** 31 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
+**Remaining scope:** 25 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
 
 ## Stage 0 — Baseline
 
@@ -49,15 +49,15 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 | 3.1 | Use RWMutex to block new reads and writes during membership changes and wait for ongoing operations | ✅ |
 | 3.2 | Copy and validate data, publish membership only on success, and track obsolete files for cleanup | ✅ |
 
-**Scope:** Ordinary I/O holds the read lock. Membership changes hold the write lock while copying files and publishing the new ring. A failed migration retains the previous membership and its data. Automatic cleanup stays disabled until Stage 4 persists membership in etcd.
+**Scope:** Ordinary I/O holds the read lock. Membership changes hold the write lock while copying files and publishing the new ring. A failed migration retains the previous membership and its data. Obsolete copies are deleted only after etcd confirms the new membership.
 
 ## Stage 4 — Persist Cluster Membership in etcd
 
 | ID | Task | Status |
 |---|---|---|
-| 4.1 | Separate video metadata and membership namespaces; update Create(), Read(), and List() | ⬜ |
-| 4.2 | Persist physical node membership as one atomic etcd value and recover it on startup | ⬜ |
-| 4.3 | Integrate membership persistence with AddNode() and RemoveNode(); verify restart recovery | ⬜ |
+| 4.1 | Separate video metadata and membership namespaces; update Create(), Read(), and List() | ✅ |
+| 4.2 | Persist physical node membership as one atomic etcd value and recover it on startup | ✅ |
+| 4.3 | Integrate membership persistence with AddNode() and RemoveNode(); verify restart recovery | ✅ |
 
 **Scope:** Use a single web server as membership coordinator. Rebuild the ring from physical node membership on restart. Persist the new snapshot before publishing the in-memory ring or deleting old copies; resolve ambiguous etcd commit outcomes before cleanup.
 
@@ -65,9 +65,9 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 
 | ID | Task | Status |
 |---|---|---|
-| 5.1 | Implement a thread-safe map of persistent gRPC connections | ⬜ |
-| 5.2 | Reuse connections for reads, writes, and migration | ⬜ |
-| 5.3 | Manage connection creation and cleanup during membership changes and shutdown | ⬜ |
+| 5.1 | Implement a thread-safe map of persistent gRPC connections | ✅ |
+| 5.2 | Reuse connections for reads, writes, and migration | ✅ |
+| 5.3 | Manage connection creation and cleanup during membership changes and shutdown | ✅ |
 
 **Scope:** Maintain one shared gRPC ClientConn per physical storage node. Capture pre-change benchmark measurements or preserve a Git tag for Stage 11.
 
@@ -160,8 +160,8 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 | 1 | Critical Correctness Fixes | ✅ |
 | 2 | Virtual-Node Consistent Hashing | ✅ |
 | 3 | Migration Synchronization | ✅ |
-| 4 | Persist Cluster Membership in etcd | ⬜ |
-| 5 | Reuse gRPC Connections | ⬜ |
+| 4 | Persist Cluster Membership in etcd | ✅ |
+| 5 | Reuse gRPC Connections | ✅ |
 | 6 | Remaining Correctness and Resource Management Fixes | ✅ |
 | 7 | CRC32C Data Integrity Verification | ⬜ |
 | 8 | Simple Data Replication and Fault Tolerance | ⬜ |

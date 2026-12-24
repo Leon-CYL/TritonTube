@@ -345,6 +345,8 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr string, adding bool) (int, error) {
 	ns.membershipMu.Lock()
 	defer ns.membershipMu.Unlock()
+	defer ns.pruneConnections()
+
 	if ns.membershipUncertain {
 		return 0, status.Error(codes.Unavailable, "cluster membership uncertain")
 	}

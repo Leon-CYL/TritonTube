@@ -3,6 +3,8 @@ package web
 import (
 	"sync"
 	"testing"
+
+	"google.golang.org/grpc/connectivity"
 )
 
 func TestGetConnectionReuse(t *testing.T) {
@@ -12,7 +14,7 @@ func TestGetConnectionReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer first.Close()
+	defer service.Close()
 
 	var wg sync.WaitGroup
 
@@ -38,5 +40,61 @@ func TestGetConnectionReuse(t *testing.T) {
 
 	if len(service.connections) != 1 {
 		t.Fatalf("expected 1 connection, got %d", len(service.connections))
+	}
+}
+
+func TestPruneConnections(t *testing.T) {
+	service := NewNetworkVideoContentService([]string{"node-a:9001"})
+	defer service.Close()
+
+	kept, err := service.getConnection("node-a:9001")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := service.getConnection("node-b:9002")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	service.membershipMu.Lock()
+	service.pruneConnections()
+	service.membershipMu.Unlock()
+
+	if len(service.connections) != 1 {
+		t.Fatalf("expected 1 connection, got %d", len(service.connections))
+	}
+
+	if kept.GetState() == connectivity.Shutdown {
+		t.Fatal("active node connection was closed")
+	}
+
+	if removed.GetState() != connectivity.Shutdown {
+		t.Fatal("obsolete connection was not closed")
+	}
+}
+
+func TestCloseConnections(t *testing.T) {
+	service := NewNetworkVideoContentService(nil)
+
+	conn, err := service.getConnection("node-a:9001")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := service.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if conn.GetState() != connectivity.Shutdown {
+		t.Fatal("connection was not closed")
+	}
+
+	if _, err := service.getConnection("node-b:9002"); err == nil {
+		t.Fatal("created connection after shutdown")
+	}
+
+	if err := service.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
