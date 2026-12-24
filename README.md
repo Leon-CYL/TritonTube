@@ -38,6 +38,23 @@ flowchart LR
     G --> H
 ```
 
+## Migration safety and limitations
+
+Membership changes wait for active storage operations and block new reads and
+writes. The web server checks each returned file identifier in request order
+and verifies destination write counts before publishing the new ring. These
+checks do not verify file contents.
+
+Membership is still in memory. Automatic deletion of obsolete source files
+stays disabled until Stage 4 persists membership. A failed migration leaves
+the old ring in place and may leave extra destination copies. Verify the
+authoritative owner and its copy before manually removing any files.
+
+There is no persistent migration transaction log, crash recovery for in-flight
+migrations, automatic rollback of destination copies, background garbage
+collection or automatic deletion retry. A timed-out RPC may still finish on
+the remote node.
+
 ## Performance
 
 See the [single thread baseline](stat.md) for upload, playback, migration,

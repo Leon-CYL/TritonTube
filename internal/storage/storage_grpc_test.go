@@ -197,3 +197,38 @@ func TestStorageGRPCReadMissingFile(t *testing.T) {
 		t.Fatalf("ReadFile: want NotFound, got %v", err)
 	}
 }
+
+func TestDeleteFilesSelectiveAndIdempotent(t *testing.T) {
+	client := newGRPCStorageClient(t)
+	ctx := t.Context()
+	for _, name := range []string{"first", "second"} {
+		if _, err := client.WriteFile(ctx, &proto.WriteRequest{VideoId: "v", Filename: name, Data: []byte(name)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := &proto.ReadRequest{VideoId: "v", Filename: "first"}
+	empty, err := client.DeleteFiles(ctx, &proto.DeleteFilesRequest{})
+	if err != nil || empty.GetCnt() != 0 {
+		t.Fatalf("empty delete: %v %v", empty, err)
+	}
+	if _, err := client.ReadFile(ctx, first); err != nil {
+		t.Fatalf("empty delete removed first file: %v", err)
+	}
+	for range 2 {
+		res, err := client.DeleteFiles(ctx, &proto.DeleteFilesRequest{Requests: []*proto.ReadRequest{first}})
+		if err != nil || res.GetCnt() != 1 {
+			t.Fatalf("delete: %v %v", res, err)
+		}
+		if _, err := client.ReadFile(ctx, first); status.Code(err) != codes.NotFound {
+			t.Fatalf("first file: %v", err)
+		}
+	}
+	_, err = client.DeleteFiles(ctx, &proto.DeleteFilesRequest{Requests: []*proto.ReadRequest{{VideoId: "other", Filename: "../v/second"}}})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("cross-video deletion: %v", err)
+	}
+	remaining, err := client.ReadFile(ctx, &proto.ReadRequest{VideoId: "v", Filename: "second"})
+	if err != nil || string(remaining.GetData()) != "second" {
+		t.Fatalf("second file: %v %v", remaining, err)
+	}
+}

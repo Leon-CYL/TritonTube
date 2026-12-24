@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	"tritontube/internal/proto"
 
@@ -273,7 +275,20 @@ type fakeStorageRPCClient struct {
 	writeResponse *proto.BatchWriteResponse
 	writeErr      error
 
-	writeRequests []*proto.BatchWriteRequest
+	writeRequests  []*proto.BatchWriteRequest
+	deleteRequests []*proto.DeleteFilesRequest
+	deleteErr      error
+	unexpectedRead *proto.BatchReadResponse
+}
+
+func (client *fakeStorageRPCClient) DeleteFiles(ctx context.Context, req *proto.DeleteFilesRequest, _ ...grpc.CallOption) (*proto.DeleteFilesResponse, error) {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.deleteRequests = append(client.deleteRequests, req)
+	if client.deleteErr != nil {
+		return nil, client.deleteErr
+	}
+	return &proto.DeleteFilesResponse{Cnt: uint32(len(req.Requests))}, ctx.Err()
 }
 
 func (client *fakeStorageRPCClient) DeleteVideo(ctx context.Context, _ *proto.DeleteVideoRequest, _ ...grpc.CallOption) (*proto.DeleteVideoResponse, error) {
@@ -312,6 +327,9 @@ func (client *fakeStorageRPCClient) ReadFiles(
 	request *proto.BatchReadRequest,
 	_ ...grpc.CallOption,
 ) (*proto.BatchReadResponse, error) {
+	if client.unexpectedRead != nil {
+		return client.unexpectedRead, nil
+	}
 	if client.readErr != nil || client.readResponse == nil || len(request.Requests) == 0 {
 		return client.readResponse, client.readErr
 	}
@@ -976,6 +994,127 @@ func TestVirtualNodeMigrationRoundTrip(t *testing.T) {
 		c := clients[addr]
 		if len(c.writeRequests) != 1 || !reflect.DeepEqual(c.writeRequests[0].Entries, c.readResponse.Entries) {
 			t.Fatalf("original files were not restored to %s", addr)
+		}
+	}
+}
+
+func TestMigrationRejectsUnexpectedFiles(t *testing.T) {
+	nodes := testStorageNodes[:2]
+	entries := migrationEntriesForOwner(t, nodes[0], nodes, 2)
+	for name, returned := range map[string][]*proto.FileEntry{
+		"reordered":      {entries[1], entries[0]},
+		"nil":            {nil, entries[1]},
+		"wrong filename": {{VideoId: entries[0].VideoId, Filename: "wrong"}, entries[1]},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := NewNetworkVideoContentService(nodes)
+			source := &fakeStorageRPCClient{readResponse: &proto.BatchReadResponse{Entries: entries}, unexpectedRead: &proto.BatchReadResponse{Entries: returned}}
+			dest := &fakeStorageRPCClient{}
+			configureMigrationFakes(t, s, map[string]*fakeStorageRPCClient{nodes[0]: source, nodes[1]: dest})
+			oldRing := append([]virtualNode(nil), s.ring...)
+			_, err := s.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: nodes[0]})
+			if status.Code(err) != codes.DataLoss {
+				t.Fatalf("want DataLoss, got %v", err)
+			}
+			if !reflect.DeepEqual(oldRing, s.ring) || len(source.deleteRequests) != 0 || len(dest.writeRequests) != 0 {
+				t.Fatal("unexpected files affected placement or storage")
+			}
+		})
+	}
+}
+
+func TestObsoleteFilesRequireAcknowledgment(t *testing.T) {
+	nodes := testStorageNodes[:2]
+	s := NewNetworkVideoContentService(nodes)
+	entries := migrationEntriesForOwner(t, nodes[0], nodes, storageBatchSize+1)
+	source := &fakeStorageRPCClient{readResponse: &proto.BatchReadResponse{Entries: entries}}
+	dest := &fakeStorageRPCClient{writeErr: errors.New("write failed")}
+	configureMigrationFakes(t, s, map[string]*fakeStorageRPCClient{nodes[0]: source, nodes[1]: dest})
+	obsolete := make(map[string][]*proto.ReadRequest)
+	proposed := NewNetworkVideoContentService(nodes[1:]).ring
+	if _, err := s.migrateSource(t.Context(), nodes[0], s.ring, proposed, obsolete); err == nil || len(obsolete) != 0 || len(source.deleteRequests) != 0 {
+		t.Fatalf("failed migration: %v, obsolete %v", err, obsolete)
+	}
+	dest.writeErr = nil
+	if _, err := s.migrateSource(t.Context(), nodes[0], s.ring, proposed, obsolete); err != nil {
+		t.Fatal(err)
+	}
+	if len(obsolete[nodes[0]]) != len(entries) {
+		t.Fatalf("obsolete: %v", obsolete)
+	}
+	for i, req := range obsolete[nodes[0]] {
+		if req.VideoId != entries[i].VideoId || req.Filename != entries[i].Filename {
+			t.Fatalf("wrong obsolete file: %v", req)
+		}
+	}
+	if _, err := s.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: nodes[0]}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(s.ring, proposed) || len(source.deleteRequests) != 0 {
+		t.Fatal("expected new ring with source copies retained")
+	}
+	// Exercise the future cleanup path explicitly, without enabling it in production.
+	s.membershipMu.Lock()
+	defer s.membershipMu.Unlock()
+	source.deleteErr = errors.New("delete failed")
+	err := s.cleanupObsoleteFiles(t.Context(), obsolete)
+	if !errors.Is(err, source.deleteErr) || len(source.deleteRequests) != 2 || len(source.deleteRequests[0].Requests) != storageBatchSize || len(source.deleteRequests[1].Requests) != 1 {
+		t.Fatalf("cleanup did not attempt both batches: %v", err)
+	}
+}
+
+func TestMembershipWaitsForActiveUpload(t *testing.T) {
+	s := NewNetworkVideoContentService([]string{"source"})
+	source := &fakeStorageRPCClient{readResponse: &proto.BatchReadResponse{}}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	s.dialStorageNode = func(addr string) (storageRPCClient, func() error, error) {
+		if addr == "source" {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+				<-release
+			}
+			return source, func() error { return nil }, nil
+		}
+		return &fakeStorageRPCClient{}, func() error { return nil }, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	upload := make(chan error, 1)
+	go func() { upload <- s.Write(ctx, "video", "segment", []byte("data")) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("upload never reached storage")
+	}
+	migration := make(chan error, 1)
+	go func() { _, err := s.AddNode(ctx, &proto.AddNodeRequest{NodeAddress: "new"}); migration <- err }()
+	// A queued writer blocks new readers while the upload holds its read lock.
+	for s.membershipMu.TryRLock() {
+		s.membershipMu.RUnlock()
+		select {
+		case err := <-migration:
+			t.Fatalf("migration finished during upload: %v", err)
+		case <-ctx.Done():
+			t.Fatal("migration did not queue")
+		default:
+			runtime.Gosched()
+		}
+	}
+	unblock()
+	for _, done := range []chan error{upload, migration} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("operations did not finish")
 		}
 	}
 }

@@ -13,6 +13,7 @@ service VideoContentStorageService {
     // migration discover files before transferring them in bounded batches.
     rpc ListFiles(BatchReadRequest) returns (BatchReadResponse);
     rpc DeleteVideo(DeleteVideoRequest) returns (DeleteVideoResponse);
+    rpc DeleteFiles(DeleteFilesRequest) returns (DeleteFilesResponse);
 }
 
 message WriteRequest {
@@ -62,3 +63,11 @@ message DeleteVideoRequest {
 }
 
 message DeleteVideoResponse {}
+
+message DeleteFilesRequest {
+    repeated ReadRequest requests = 1;
+}
+
+message DeleteFilesResponse {
+    uint32 cnt = 1;
+}

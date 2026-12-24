@@ -354,6 +354,32 @@ func splitStoredPath(path string) []string {
 	return nil
 }
 
-func isDirectoryNotEmpty(err error) bool {
-	return errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)
+// DeleteFiles counts each requested file that is absent after the operation.
+func (ss *StorageServer) DeleteFiles(ctx context.Context, req *proto.DeleteFilesRequest) (*proto.DeleteFilesResponse, error) {
+	var count uint32
+	for _, request := range req.GetRequests() {
+		if err := ctx.Err(); err != nil {
+			return nil, storageError(err)
+		}
+		id, name := request.GetVideoId(), request.GetFilename()
+		if id == "." || id == ".." || strings.ContainsAny(id, `/\`) || name == "." || !fs.ValidPath(name) || strings.Contains(name, `\`) {
+			return nil, status.Error(codes.InvalidArgument, "invalid deletion path")
+		}
+		path, err := ss.filePath(id, name)
+		if err != nil {
+			return nil, err
+		}
+		info, err := os.Lstat(path)
+		if err == nil {
+			if !info.Mode().IsRegular() {
+				return nil, status.Error(codes.InvalidArgument, "expected a regular file")
+			}
+			err = os.Remove(path)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, storageError(err)
+		}
+		count++
+	}
+	return &proto.DeleteFilesResponse{Cnt: count}, nil
 }

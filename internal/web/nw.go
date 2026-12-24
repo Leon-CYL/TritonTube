@@ -51,6 +51,7 @@ type storageRPCClient interface {
 	ReadFiles(context.Context, *proto.BatchReadRequest, ...grpc.CallOption) (*proto.BatchReadResponse, error)
 	WriteFiles(context.Context, *proto.BatchWriteRequest, ...grpc.CallOption) (*proto.BatchWriteResponse, error)
 	DeleteVideo(context.Context, *proto.DeleteVideoRequest, ...grpc.CallOption) (*proto.DeleteVideoResponse, error)
+	DeleteFiles(context.Context, *proto.DeleteFilesRequest, ...grpc.CallOption) (*proto.DeleteFilesResponse, error)
 }
 
 const storageBatchSize = 4
@@ -339,9 +340,11 @@ func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr
 	}
 	start := time.Now()
 	defer func() { log.Printf("%s total time: %.3f ms", operation, durationMilliseconds(time.Since(start))) }()
+
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+
 	if addr == "" {
 		return 0, status.Error(codes.InvalidArgument, "storage address must not be empty")
 	}
@@ -357,10 +360,12 @@ func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr
 		if exists {
 			return 0, status.Errorf(codes.AlreadyExists, "storage node %s already exists", addr)
 		}
+
 		_, closeClient, err := ns.dialNode(ctx, addr)
 		if err != nil {
 			return 0, err
 		}
+
 		closeClient()
 		proposedServers[addr] = struct{}{}
 		// Each virtual point can take files from a different physical node.
@@ -370,9 +375,11 @@ func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr
 		}
 		sort.Strings(sources)
 	} else {
+
 		if !exists {
 			return 0, status.Errorf(codes.NotFound, "storage node %s does not exist", addr)
 		}
+
 		if len(currentServers) <= 1 {
 			return 0, status.Error(codes.FailedPrecondition, "cannot remove the last storage node")
 		}
@@ -381,11 +388,12 @@ func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr
 
 	proposedRing := buildHashRing(proposedServers)
 	total := 0
+	obsolete := make(map[string][]*proto.ReadRequest)
 	for _, source := range sources {
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		written, err := ns.migrateSource(ctx, source, currentRing, proposedRing)
+		written, err := ns.migrateSource(ctx, source, currentRing, proposedRing, obsolete)
 		total += written
 		if err != nil {
 			return total, err
@@ -393,12 +401,55 @@ func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr
 	}
 
 	ns.mu.Lock()
-	defer ns.mu.Unlock()
 	if err := ctx.Err(); err != nil {
+		ns.mu.Unlock()
 		return total, err
 	}
 	ns.ring, ns.storageServers = proposedRing, proposedServers
+	ns.mu.Unlock()
+
+	// TODO Stage 4: persist membership before enabling obsolete file cleanup.
 	return total, nil
+}
+
+// cleanupObsoleteFiles requires committed membership and an exclusive membershipMu.
+// Call it with a separate bounded context after releasing mu.
+func (ns *NetworkVideoContentService) cleanupObsoleteFiles(ctx context.Context, obsolete map[string][]*proto.ReadRequest) error {
+	var result error
+	for addr, requests := range obsolete {
+		if len(requests) == 0 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(result, err)
+		}
+		client, closeClient, err := ns.dialNode(ctx, addr)
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("connect to %s for cleanup: %w", addr, err))
+			continue
+		}
+		for start := 0; start < len(requests); start += storageBatchSize {
+			if err := ctx.Err(); err != nil {
+				closeClient()
+				return errors.Join(result, err)
+			}
+			batch := requests[start:min(start+storageBatchSize, len(requests))]
+			rpcCtx, cancel := context.WithTimeout(ctx, migrationRPCTimeout)
+			response, err := client.DeleteFiles(rpcCtx, &proto.DeleteFilesRequest{Requests: batch})
+			cancel()
+			if err != nil {
+				result = errors.Join(result, fmt.Errorf("cleanup on %s at file %d: %w", addr, start, err))
+				continue
+			}
+			if response == nil || response.Cnt != uint32(len(batch)) {
+				result = errors.Join(result, fmt.Errorf("incomplete cleanup on %s: deleted %d of %d files", addr, response.GetCnt(), len(batch)))
+			}
+		}
+		if err := closeClient(); err != nil {
+			result = errors.Join(result, fmt.Errorf("close cleanup connection to %s: %w", addr, err))
+		}
+	}
+	return result
 }
 
 func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination storageRPCClient, entries []*proto.FileEntry) (int, time.Duration, time.Duration, error) {
@@ -459,6 +510,15 @@ func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination
 					results <- migrationResult{readTime: readTime, err: fmt.Errorf("read batch starting at file %d returned %d of %d files", batch.start, len(readResponse.GetEntries()), len(batch.requests))}
 					cancel()
 					return
+				}
+
+				for i, entry := range readResponse.Entries {
+					request := batch.requests[i]
+					if entry == nil || entry.VideoId != request.VideoId || entry.Filename != request.Filename {
+						results <- migrationResult{readTime: readTime, err: status.Error(codes.DataLoss, "migration returned unexpected files")}
+						cancel()
+						return
+					}
 				}
 
 				if size := gproto.Size(readResponse); size > storageBatchMaxBytes {
@@ -571,7 +631,7 @@ func (ns *NetworkVideoContentService) migrateToDestination(ctx context.Context, 
 	return written, nil
 }
 
-func (ns *NetworkVideoContentService) migrateSource(ctx context.Context, sourceAddr string, currentRing, proposedRing []virtualNode) (int, error) {
+func (ns *NetworkVideoContentService) migrateSource(ctx context.Context, sourceAddr string, currentRing, proposedRing []virtualNode, obsolete map[string][]*proto.ReadRequest) (int, error) {
 	srcClient, closeSource, err := ns.dialNode(ctx, sourceAddr)
 	if err != nil {
 		return 0, err
@@ -624,6 +684,13 @@ func (ns *NetworkVideoContentService) migrateSource(ctx context.Context, sourceA
 
 		if err != nil {
 			return total, err
+		}
+
+		for _, entry := range entries {
+			obsolete[sourceAddr] = append(obsolete[sourceAddr], &proto.ReadRequest{
+				VideoId:  entry.VideoId,
+				Filename: entry.Filename,
+			})
 		}
 	}
 

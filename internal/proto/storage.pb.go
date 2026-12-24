@@ -539,6 +539,94 @@ func (*DeleteVideoResponse) Descriptor() ([]byte, []int) {
 	return file_proto_storage_proto_rawDescGZIP(), []int{10}
 }
 
+type DeleteFilesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Requests      []*ReadRequest         `protobuf:"bytes,1,rep,name=requests,proto3" json:"requests,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteFilesRequest) Reset() {
+	*x = DeleteFilesRequest{}
+	mi := &file_proto_storage_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteFilesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteFilesRequest) ProtoMessage() {}
+
+func (x *DeleteFilesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_storage_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteFilesRequest.ProtoReflect.Descriptor instead.
+func (*DeleteFilesRequest) Descriptor() ([]byte, []int) {
+	return file_proto_storage_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *DeleteFilesRequest) GetRequests() []*ReadRequest {
+	if x != nil {
+		return x.Requests
+	}
+	return nil
+}
+
+type DeleteFilesResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Cnt           uint32                 `protobuf:"varint,1,opt,name=cnt,proto3" json:"cnt,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteFilesResponse) Reset() {
+	*x = DeleteFilesResponse{}
+	mi := &file_proto_storage_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteFilesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteFilesResponse) ProtoMessage() {}
+
+func (x *DeleteFilesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_storage_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteFilesResponse.ProtoReflect.Descriptor instead.
+func (*DeleteFilesResponse) Descriptor() ([]byte, []int) {
+	return file_proto_storage_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *DeleteFilesResponse) GetCnt() uint32 {
+	if x != nil {
+		return x.Cnt
+	}
+	return 0
+}
+
 var File_proto_storage_proto protoreflect.FileDescriptor
 
 const file_proto_storage_proto_rawDesc = "" +
@@ -571,7 +659,11 @@ const file_proto_storage_proto_rawDesc = "" +
 	"\aentries\x18\x01 \x03(\v2\x15.tritontube.FileEntryR\aentries\".\n" +
 	"\x12DeleteVideoRequest\x12\x18\n" +
 	"\avideoId\x18\x01 \x01(\tR\avideoId\"\x15\n" +
-	"\x13DeleteVideoResponse2\xce\x03\n" +
+	"\x13DeleteVideoResponse\"I\n" +
+	"\x12DeleteFilesRequest\x123\n" +
+	"\brequests\x18\x01 \x03(\v2\x17.tritontube.ReadRequestR\brequests\"'\n" +
+	"\x13DeleteFilesResponse\x12\x10\n" +
+	"\x03cnt\x18\x01 \x01(\rR\x03cnt2\x9e\x04\n" +
 	"\x1aVideoContentStorageService\x12@\n" +
 	"\tWriteFile\x12\x18.tritontube.WriteRequest\x1a\x19.tritontube.WriteResponse\x12K\n" +
 	"\n" +
@@ -579,7 +671,8 @@ const file_proto_storage_proto_rawDesc = "" +
 	"\bReadFile\x12\x17.tritontube.ReadRequest\x1a\x18.tritontube.ReadResponse\x12H\n" +
 	"\tReadFiles\x12\x1c.tritontube.BatchReadRequest\x1a\x1d.tritontube.BatchReadResponse\x12H\n" +
 	"\tListFiles\x12\x1c.tritontube.BatchReadRequest\x1a\x1d.tritontube.BatchReadResponse\x12N\n" +
-	"\vDeleteVideo\x12\x1e.tritontube.DeleteVideoRequest\x1a\x1f.tritontube.DeleteVideoResponseB\x16Z\x14internal/proto;protob\x06proto3"
+	"\vDeleteVideo\x12\x1e.tritontube.DeleteVideoRequest\x1a\x1f.tritontube.DeleteVideoResponse\x12N\n" +
+	"\vDeleteFiles\x12\x1e.tritontube.DeleteFilesRequest\x1a\x1f.tritontube.DeleteFilesResponseB\x16Z\x14internal/proto;protob\x06proto3"
 
 var (
 	file_proto_storage_proto_rawDescOnce sync.Once
@@ -593,7 +686,7 @@ func file_proto_storage_proto_rawDescGZIP() []byte {
 	return file_proto_storage_proto_rawDescData
 }
 
-var file_proto_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_proto_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_proto_storage_proto_goTypes = []any{
 	(*WriteRequest)(nil),        // 0: tritontube.WriteRequest
 	(*WriteResponse)(nil),       // 1: tritontube.WriteResponse
@@ -606,28 +699,33 @@ var file_proto_storage_proto_goTypes = []any{
 	(*BatchReadResponse)(nil),   // 8: tritontube.BatchReadResponse
 	(*DeleteVideoRequest)(nil),  // 9: tritontube.DeleteVideoRequest
 	(*DeleteVideoResponse)(nil), // 10: tritontube.DeleteVideoResponse
+	(*DeleteFilesRequest)(nil),  // 11: tritontube.DeleteFilesRequest
+	(*DeleteFilesResponse)(nil), // 12: tritontube.DeleteFilesResponse
 }
 var file_proto_storage_proto_depIdxs = []int32{
 	2,  // 0: tritontube.BatchWriteRequest.entries:type_name -> tritontube.FileEntry
 	5,  // 1: tritontube.BatchReadRequest.requests:type_name -> tritontube.ReadRequest
 	2,  // 2: tritontube.BatchReadResponse.entries:type_name -> tritontube.FileEntry
-	0,  // 3: tritontube.VideoContentStorageService.WriteFile:input_type -> tritontube.WriteRequest
-	3,  // 4: tritontube.VideoContentStorageService.WriteFiles:input_type -> tritontube.BatchWriteRequest
-	5,  // 5: tritontube.VideoContentStorageService.ReadFile:input_type -> tritontube.ReadRequest
-	7,  // 6: tritontube.VideoContentStorageService.ReadFiles:input_type -> tritontube.BatchReadRequest
-	7,  // 7: tritontube.VideoContentStorageService.ListFiles:input_type -> tritontube.BatchReadRequest
-	9,  // 8: tritontube.VideoContentStorageService.DeleteVideo:input_type -> tritontube.DeleteVideoRequest
-	1,  // 9: tritontube.VideoContentStorageService.WriteFile:output_type -> tritontube.WriteResponse
-	4,  // 10: tritontube.VideoContentStorageService.WriteFiles:output_type -> tritontube.BatchWriteResponse
-	6,  // 11: tritontube.VideoContentStorageService.ReadFile:output_type -> tritontube.ReadResponse
-	8,  // 12: tritontube.VideoContentStorageService.ReadFiles:output_type -> tritontube.BatchReadResponse
-	8,  // 13: tritontube.VideoContentStorageService.ListFiles:output_type -> tritontube.BatchReadResponse
-	10, // 14: tritontube.VideoContentStorageService.DeleteVideo:output_type -> tritontube.DeleteVideoResponse
-	9,  // [9:15] is the sub-list for method output_type
-	3,  // [3:9] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	5,  // 3: tritontube.DeleteFilesRequest.requests:type_name -> tritontube.ReadRequest
+	0,  // 4: tritontube.VideoContentStorageService.WriteFile:input_type -> tritontube.WriteRequest
+	3,  // 5: tritontube.VideoContentStorageService.WriteFiles:input_type -> tritontube.BatchWriteRequest
+	5,  // 6: tritontube.VideoContentStorageService.ReadFile:input_type -> tritontube.ReadRequest
+	7,  // 7: tritontube.VideoContentStorageService.ReadFiles:input_type -> tritontube.BatchReadRequest
+	7,  // 8: tritontube.VideoContentStorageService.ListFiles:input_type -> tritontube.BatchReadRequest
+	9,  // 9: tritontube.VideoContentStorageService.DeleteVideo:input_type -> tritontube.DeleteVideoRequest
+	11, // 10: tritontube.VideoContentStorageService.DeleteFiles:input_type -> tritontube.DeleteFilesRequest
+	1,  // 11: tritontube.VideoContentStorageService.WriteFile:output_type -> tritontube.WriteResponse
+	4,  // 12: tritontube.VideoContentStorageService.WriteFiles:output_type -> tritontube.BatchWriteResponse
+	6,  // 13: tritontube.VideoContentStorageService.ReadFile:output_type -> tritontube.ReadResponse
+	8,  // 14: tritontube.VideoContentStorageService.ReadFiles:output_type -> tritontube.BatchReadResponse
+	8,  // 15: tritontube.VideoContentStorageService.ListFiles:output_type -> tritontube.BatchReadResponse
+	10, // 16: tritontube.VideoContentStorageService.DeleteVideo:output_type -> tritontube.DeleteVideoResponse
+	12, // 17: tritontube.VideoContentStorageService.DeleteFiles:output_type -> tritontube.DeleteFilesResponse
+	11, // [11:18] is the sub-list for method output_type
+	4,  // [4:11] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_proto_storage_proto_init() }
@@ -641,7 +739,7 @@ func file_proto_storage_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_storage_proto_rawDesc), len(file_proto_storage_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
