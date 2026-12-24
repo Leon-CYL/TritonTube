@@ -17,7 +17,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
 	gproto "google.golang.org/protobuf/proto"
@@ -78,7 +77,7 @@ func NewNetworkVideoContentService(storageServers []string) *NetworkVideoContent
 	return &NetworkVideoContentService{
 		ring:           buildHashRing(servers),
 		storageServers: servers,
-		connections: make(map[string]*grpc.ClientConn),
+		connections:    make(map[string]*grpc.ClientConn),
 	}
 }
 
@@ -106,6 +105,7 @@ func (ns *NetworkVideoContentService) FindStorageAddr(key string) string {
 func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, filename string) ([]byte, error) {
 	ns.membershipMu.RLock()
 	defer ns.membershipMu.RUnlock()
+
 	if ns.membershipUncertain {
 		return nil, status.Error(codes.Unavailable, "cluster membership uncertain")
 	}
@@ -118,40 +118,34 @@ func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, 
 
 	start := time.Now()
 	storageAddr := ns.FindStorageAddr(filepath)
+
 	if storageAddr == "" {
 		return nil, status.Error(codes.Unavailable, "no storage node available")
 	}
+
 	hashLookupTime := time.Since(start)
+
 	if contentReadLoggingEnabled() {
 		log.Printf("Consistent hash lookup time: %.3f ms", durationMilliseconds(hashLookupTime))
 	}
 
-	conn, err := grpc.NewClient(
-		storageAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallRecvMsgSize(proto.MaxMessageSize),
-			grpc.MaxCallSendMsgSize(proto.MaxMessageSize),
-		),
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-
-	client := proto.NewVideoContentStorageServiceClient(conn)
-
 	start = time.Now()
 	rpcCtx, cancel := context.WithTimeout(ctx, storageReadTimeout)
 	defer cancel()
-	response, err := client.ReadFile(rpcCtx, &proto.ReadRequest{
-		VideoId:  videoId,
-		Filename: filename,
-	})
+
+	client, closeClient, err := ns.dialNode(rpcCtx, storageAddr)
 	if err != nil {
 		return nil, err
 	}
+	defer closeClient()
+
+	response, err := client.ReadFile(rpcCtx, &proto.ReadRequest{VideoId: videoId, Filename: filename})
+	if err != nil {
+		return nil, err
+	}
+
 	grpcTime := time.Since(start)
+
 	if contentReadLoggingEnabled() {
 		log.Printf("gRPC read file time: %.3f ms", durationMilliseconds(grpcTime))
 	}
@@ -738,36 +732,39 @@ func (ns *NetworkVideoContentService) migrateSource(ctx context.Context, sourceA
 func (ns *NetworkVideoContentService) dialNode(ctx context.Context, address string) (storageRPCClient, func() error, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, storageDialTimeout)
 	defer cancel()
+
 	if err := dialCtx.Err(); err != nil {
 		return nil, nil, err
 	}
+
 	if ns.dialStorageNode != nil {
 		return ns.dialStorageNode(address)
 	}
 
-	conn, err := grpc.NewClient(
-		address,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallRecvMsgSize(proto.MaxMessageSize),
-			grpc.MaxCallSendMsgSize(proto.MaxMessageSize),
-		),
-	)
+	conn, err := ns.getConnection(address)
 	if err != nil {
 		return nil, nil, err
 	}
+
 	conn.Connect()
+
 	for state := conn.GetState(); state != connectivity.Ready; state = conn.GetState() {
-		if state == connectivity.TransientFailure {
-			conn.Close()
+		if state == connectivity.TransientFailure || state == connectivity.Shutdown {
 			return nil, nil, status.Error(codes.Unavailable, "storage node unavailable")
 		}
+
 		if !conn.WaitForStateChange(dialCtx, state) {
-			conn.Close()
 			return nil, nil, dialCtx.Err()
 		}
 	}
-	return proto.NewVideoContentStorageServiceClient(conn), conn.Close, nil
+
+	if err := dialCtx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	client := proto.NewVideoContentStorageServiceClient(conn)
+
+	return client, func() error { return nil }, nil
 }
 
 func (ns *NetworkVideoContentService) ListNodes(ctx context.Context, req *proto.ListNodesRequest) (*proto.ListNodesResponse, error) {
