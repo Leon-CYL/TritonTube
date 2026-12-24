@@ -37,10 +37,9 @@ const (
 type NetworkVideoContentService struct {
 	proto.UnimplementedVideoContentAdminServiceServer
 	mu             sync.RWMutex
-	membershipSlot chan struct{}
+	membershipMu   sync.RWMutex
 	ring           []virtualNode
 	storageServers map[string]struct{}
-	pendingWrites  map[string][]*proto.FileEntry
 
 	dialStorageNode func(string) (storageRPCClient, func() error, error)
 }
@@ -66,10 +65,8 @@ func NewNetworkVideoContentService(storageServers []string) *NetworkVideoContent
 	}
 
 	return &NetworkVideoContentService{
-		membershipSlot: make(chan struct{}, 1),
 		ring:           buildHashRing(servers),
 		storageServers: servers,
-		pendingWrites:  make(map[string][]*proto.FileEntry),
 	}
 }
 
@@ -95,6 +92,13 @@ func (ns *NetworkVideoContentService) FindStorageAddr(key string) string {
 }
 
 func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, filename string) ([]byte, error) {
+	ns.membershipMu.RLock()
+	defer ns.membershipMu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	filepath := videoId + "/" + filename
 
 	start := time.Now()
@@ -198,13 +202,22 @@ func migrationEntrySize(entry *proto.FileEntry) (int, error) {
 }
 
 func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []ContentFile) (int, error) {
+	ns.membershipMu.RLock()
+	defer ns.membershipMu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
 	grouped := make(map[string][]*proto.FileEntry)
 	for _, file := range files {
 		key := file.VideoID + "/" + file.Filename
 		storageAddr := ns.FindStorageAddr(key)
+
 		if storageAddr == "" {
 			return 0, status.Error(codes.Unavailable, "no storage node available")
 		}
+
 		grouped[storageAddr] = append(grouped[storageAddr], &proto.FileEntry{
 			VideoId: file.VideoID, Filename: file.Filename, Data: file.Data,
 		})
@@ -216,24 +229,29 @@ func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []Co
 		if err != nil {
 			return written, err
 		}
+
 		client, closeClient, err := ns.dialNode(ctx, storageAddr)
 		if err != nil {
 			return written, fmt.Errorf("connect to storage node %s: %w", storageAddr, err)
 		}
+
 		for _, batch := range batches {
 			rpcCtx, cancelRPC := context.WithTimeout(ctx, storageWriteTimeout)
 			response, writeErr := client.WriteFiles(rpcCtx, &proto.BatchWriteRequest{Entries: batch})
 			cancelRPC()
+
 			if writeErr != nil {
 				closeClient()
 				return written, fmt.Errorf("batch write to %s: %w", storageAddr, writeErr)
 			}
+
 			if response == nil || response.Cnt != uint32(len(batch)) {
 				closeClient()
 				return written, fmt.Errorf("batch write to %s wrote %d of %d files", storageAddr, response.GetCnt(), len(batch))
 			}
 			written += int(response.Cnt)
 		}
+
 		if err := closeClient(); err != nil {
 			return written, err
 		}
@@ -242,15 +260,11 @@ func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []Co
 }
 
 func (ns *NetworkVideoContentService) DeleteVideo(ctx context.Context, videoID string) error {
+	ns.membershipMu.RLock()
+	defer ns.membershipMu.RUnlock()
 
-	// Prevent membership changes during cleanup.
-	select {
-	case ns.membershipSlot <- struct{}{}:
-		defer func() {
-			<-ns.membershipSlot
-		}()
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	ns.mu.RLock()
@@ -274,13 +288,7 @@ func (ns *NetworkVideoContentService) DeleteVideo(ctx context.Context, videoID s
 		}
 
 		rpcCtx, cancel := context.WithTimeout(ctx, storageWriteTimeout)
-
-		_, err = client.DeleteVideo(
-			rpcCtx,
-			&proto.DeleteVideoRequest{
-				VideoId: videoID,
-			},
-		)
+		_, err = client.DeleteVideo(rpcCtx, &proto.DeleteVideoRequest{VideoId: videoID})
 
 		cancel()
 		closeClient()
@@ -320,6 +328,9 @@ func (ns *NetworkVideoContentService) RemoveNode(ctx context.Context, req *proto
 }
 
 func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr string, adding bool) (int, error) {
+	ns.membershipMu.Lock()
+	defer ns.membershipMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(ctx, migrationTimeout)
 	defer cancel()
 	operation := "RemoveNode"
@@ -333,12 +344,6 @@ func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr
 	}
 	if addr == "" {
 		return 0, status.Error(codes.InvalidArgument, "storage address must not be empty")
-	}
-	select {
-	case ns.membershipSlot <- struct{}{}:
-		defer func() { <-ns.membershipSlot }()
-	case <-ctx.Done():
-		return 0, ctx.Err()
 	}
 
 	// Published rings and membership maps are immutable.

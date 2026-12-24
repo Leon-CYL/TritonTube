@@ -183,11 +183,35 @@ func TestRequestCancellationStopsTranscoding(t *testing.T) {
 
 func TestQueuedMigrationCancellation(t *testing.T) {
 	s := NewNetworkVideoContentService(testStorageNodes)
-	s.membershipSlot <- struct{}{}
-	defer func() { <-s.membershipSlot }()
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// Hold a reader until the removal queues for exclusive access.
+	s.membershipMu.RLock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.RemoveNode(ctx, &proto.RemoveNodeRequest{NodeAddress: testStorageNodes[0]})
+		done <- err
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for s.membershipMu.TryRLock() {
+		s.membershipMu.RUnlock()
+		if time.Now().After(deadline) {
+			cancel()
+			s.membershipMu.RUnlock()
+			t.Fatal("removal did not queue for the membership lock")
+		}
+		runtime.Gosched()
+	}
 	cancel()
-	_, err := s.RemoveNode(ctx, &proto.RemoveNodeRequest{NodeAddress: testStorageNodes[0]})
+	s.membershipMu.RUnlock()
+
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("canceled removal did not finish after the lock was released")
+	}
 	if status.Code(err) != codes.Canceled || len(s.storageServers) != len(testStorageNodes) {
 		t.Fatalf("canceled removal: %v, ring %v", err, s.storageServers)
 	}
