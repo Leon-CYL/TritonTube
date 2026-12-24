@@ -96,7 +96,20 @@ func run() error {
 			return errors.New("content options require one admin address and at least one storage node")
 		}
 
-		networkService := web.NewNetworkVideoContentService(nodes[1:])
+		etcdService, ok := metadataService.(*web.EtcdVideoMetadataService)
+		if !ok {
+			return fmt.Errorf("network storage requires etcd")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		addresses, err := etcdService.LoadOrInitMembership(ctx, nodes[1:])
+		cancel()
+
+		if err != nil {
+			return fmt.Errorf("initialize cluster membership: %w", err)
+		}
+
+		networkService := web.NewNetworkVideoContentService(addresses)
 
 		grpcServer = grpc.NewServer()
 		proto.RegisterVideoContentAdminServiceServer(grpcServer, networkService)
