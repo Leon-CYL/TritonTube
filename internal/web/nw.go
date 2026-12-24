@@ -42,6 +42,9 @@ type NetworkVideoContentService struct {
 	membershipUncertain bool
 	ring                []virtualNode
 	storageServers      map[string]struct{}
+	connMu              sync.Mutex
+	connections         map[string]*grpc.ClientConn
+	connectionsClosed   bool
 
 	dialStorageNode func(string) (storageRPCClient, func() error, error)
 }
@@ -75,6 +78,7 @@ func NewNetworkVideoContentService(storageServers []string) *NetworkVideoContent
 	return &NetworkVideoContentService{
 		ring:           buildHashRing(servers),
 		storageServers: servers,
+		connections: make(map[string]*grpc.ClientConn),
 	}
 }
 
