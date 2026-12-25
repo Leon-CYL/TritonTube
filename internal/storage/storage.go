@@ -108,7 +108,7 @@ func (ss *StorageServer) WriteFile(ctx context.Context, req *proto.WriteRequest)
 		return nil, storageError(err)
 	}
 
-	if err := atomicWriteFile(filePath, req.Data); err != nil {
+	if err := writeChecksummedFile(filePath, req.Data); err != nil {
 		return nil, storageError(err)
 	}
 
@@ -118,9 +118,11 @@ func (ss *StorageServer) WriteFile(ctx context.Context, req *proto.WriteRequest)
 // WriteFiles writes a batch of files to the server's storage directory.
 func (ss *StorageServer) WriteFiles(ctx context.Context, req *proto.BatchWriteRequest) (*proto.BatchWriteResponse, error) {
 	var count uint32
+	
 	if err := ctx.Err(); err != nil {
 		return &proto.BatchWriteResponse{}, storageError(err)
 	}
+
 	for _, entry := range req.GetEntries() {
 		if err := ctx.Err(); err != nil {
 			return &proto.BatchWriteResponse{Cnt: count}, storageError(err)
@@ -135,7 +137,7 @@ func (ss *StorageServer) WriteFiles(ctx context.Context, req *proto.BatchWriteRe
 			return &proto.BatchWriteResponse{Cnt: count}, storageError(err)
 		}
 
-		if err := atomicWriteFile(filePath, entry.Data); err != nil {
+		if err := writeChecksummedFile(filePath, entry.Data); err != nil {
 			return &proto.BatchWriteResponse{Cnt: count}, storageError(err)
 		}
 		count++
