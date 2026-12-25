@@ -144,7 +144,8 @@ services:
     restart: unless-stopped
 
   web:
-    stop_grace_period: 4m
+    # Allow HTTP drain, worker drain and bounded failure cleanup.
+    stop_grace_period: 9m
     build:
       context: .
       dockerfile: Dockerfile.web

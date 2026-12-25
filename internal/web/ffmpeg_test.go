@@ -3,13 +3,14 @@ package web
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -33,120 +34,178 @@ func uploadRequest(t *testing.T, ctx context.Context, name string, data []byte) 
 	return req
 }
 
-type slotMetadata struct{ VideoMetadataService }
+type uploadTestMetadata struct {
+	VideoMetadataService
+	mu               sync.Mutex
+	status           map[string]VideoStatus
+	failErr          error
+	failureAttempted bool
+}
 
-func (slotMetadata) BeginUpload(context.Context, string) (int64, error)  { return 1, nil }
-func (slotMetadata) FailUpload(context.Context, string, int64) error     { return nil }
-func (slotMetadata) CompleteUpload(context.Context, string, int64) error { return nil }
+func (m *uploadTestMetadata) BeginUpload(_ context.Context, id string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.status[id]; ok {
+		return 0, ErrVideoExists
+	}
+	m.status[id] = VideoUploading
+	return 42, nil
+}
 
-func TestFFmpegSlots(t *testing.T) {
+func (m *uploadTestMetadata) CompleteUpload(ctx context.Context, id string, revision int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if revision != 42 || ctx.Err() != nil {
+		return errUploadReservationChanged
+	}
+	m.status[id] = VideoReady
+	return nil
+}
+
+func (m *uploadTestMetadata) FailUpload(ctx context.Context, id string, revision int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failureAttempted = true
+	if m.failErr != nil {
+		return m.failErr
+	}
+	if _, ok := ctx.Deadline(); !ok || ctx.Err() != nil || revision != 42 {
+		return errUploadReservationChanged
+	}
+	m.status[id] = VideoFailed
+	return nil
+}
+
+func startUploadTest(t *testing.T, content VideoContentService) (*server, *uploadTestMetadata) {
+	t.Helper()
+	metadata := &uploadTestMetadata{status: make(map[string]VideoStatus)}
+	s := NewServer(metadata, content)
+	s.StartTranscodeWorkers()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = s.StopTranscodeWorkers(ctx)
+	})
+	return s, metadata
+}
+
+func submitUpload(t *testing.T, s *server, id string, want int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel() // Simulate disconnect as soon as HTTP returns.
+	w := httptest.NewRecorder()
+	s.handleUpload(w, uploadRequest(t, ctx, id, []byte("video")))
+	if w.Code != want {
+		t.Fatalf("%s: got %d %q, want %d", id, w.Code, w.Body.String(), want)
+	}
+	if want == http.StatusAccepted && w.Body.String() != "Video "+id+" accepted for transcoding\n" {
+		t.Fatal(w.Body.String())
+	}
+}
+
+func drainUploads(t *testing.T, s *server) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := s.StopTranscodeWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAsyncUploadLifecycle(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX shell")
 	}
-	dir := t.TempDir()
-	t.Setenv("MARKERS", dir)
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	// Hold each process until its individual release marker exists.
-	script := `#!/bin/sh
+	for _, abort := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", abort), func(t *testing.T) {
+			dir := t.TempDir()
+			staged := t.TempDir()
+			t.Setenv("TMPDIR", staged)
+			t.Setenv("MARKERS", dir)
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			script := `#!/bin/sh
 name=${2##*/}
-: > "$MARKERS/$name"
-while [ ! -f "$MARKERS/$name.release" ]; do sleep 0.02; done
-if [ "$name" = first.mp4 ]; then echo private-diagnostic >&2; exit 1; fi
+echo "$2" > "$MARKERS/$name"
+while [ ! -f "$MARKERS/release" ]; do sleep 0.02; done
+[ "$name" != invalid.mp4 ] || exit 1
 for manifest do :; done
-echo dash > "$manifest"
+cat "$2" > "$manifest"
 `
-	if err := os.WriteFile(filepath.Join(dir, "ffmpeg"), []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	storage := blockedUpload{started: make(chan struct{}, 3)}
-	s := NewServer(slotMetadata{}, storage)
-	start := func(name string) (context.CancelFunc, <-chan *httptest.ResponseRecorder) {
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		t.Cleanup(cancel)
-		req := uploadRequest(t, ctx, name, nil)
-		done := make(chan *httptest.ResponseRecorder, 1)
-		go func() {
-			w := httptest.NewRecorder()
-			s.handleUpload(w, req)
-			done <- w
-		}()
-		return cancel, done
-	}
-	wait := func(done <-chan *httptest.ResponseRecorder) *httptest.ResponseRecorder {
-		t.Helper()
-		select {
-		case w := <-done:
-			return w
-		case <-time.After(3 * time.Second):
-			t.Fatal("upload did not finish")
-			return nil
-		}
-	}
-	started := func(name string) bool {
-		_, err := os.Stat(filepath.Join(dir, name+".mp4"))
-		return err == nil
-	}
-	awaitStart := func(name string) {
-		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for !started(name) {
-			if time.Now().After(deadline) {
-				t.Fatalf("%s did not start", name)
+			if err := os.WriteFile(filepath.Join(dir, "ffmpeg"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
 			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}
-	release := func(name string) {
-		if err := os.WriteFile(filepath.Join(dir, name+".mp4.release"), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	_, first := start("first")
-	cancelSecond, second := start("second")
-	awaitStart("first")
-	awaitStart("second")
-	cancelWaiting, waiting := start("waiting")
-	time.Sleep(100 * time.Millisecond)
-	cancelWaiting()
-	wait(waiting)
-	if started("waiting") || len(s.ffmpegSlots) != 2 {
-		t.Fatal("waiting request took a slot")
-	}
-	cancelThird, third := start("third")
-	time.Sleep(100 * time.Millisecond)
-	if started("third") {
-		t.Fatal("third transcoder exceeded limit")
-	}
-	release("first")
-	w := wait(first)
-	if w.Code != http.StatusInternalServerError || strings.TrimSpace(w.Body.String()) != "Error generating DASH content" {
-		t.Fatalf("unexpected failure response %d %q", w.Code, w.Body.String())
-	}
-	awaitStart("third")
-	release("third")
-	select {
-	case <-storage.started:
-		if len(s.ffmpegSlots) != 1 {
-			t.Fatal("storage write retained FFmpeg slot")
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("storage write never started")
-	}
-	cancelThird()
-	cancelSecond()
-	wait(third)
-	wait(second)
-	if len(s.ffmpegSlots) != 0 {
-		t.Fatal("leaked FFmpeg slots")
+			service, clients := replicaFixture(t, testStorageNodes, nil)
+			s, m := startUploadTest(t, service)
+			for _, id := range []string{"first", "second"} {
+				submitUpload(t, s, id, http.StatusAccepted)
+				deadline := time.Now().Add(3 * time.Second)
+				for {
+					if _, err := os.Stat(filepath.Join(dir, id+".mp4")); err == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("worker did not start", id)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			submitUpload(t, s, "first", http.StatusConflict)
+			for i := 0; i < transcodeQueueCapacity; i++ {
+				id := fmt.Sprintf("queued%d", i)
+				if i == 0 {
+					id = "invalid"
+				}
+				submitUpload(t, s, id, http.StatusAccepted)
+			}
+			// Even an unparseable request is rejected before parsing at capacity.
+			w := httptest.NewRecorder()
+			s.handleUpload(w, httptest.NewRequest("POST", "/upload", nil))
+			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "5" {
+				t.Fatal("missing queue backpressure")
+			}
+			if abort {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				if err := s.StopTranscodeWorkers(ctx); err != context.Canceled {
+					t.Fatalf("stop: %v", err)
+				}
+			} else {
+				if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				drainUploads(t, s)
+			}
+			if len(m.status) != 2+transcodeQueueCapacity {
+				t.Fatal(m.status)
+			}
+			for id, state := range m.status {
+				want := VideoReady
+				if abort || id == "invalid" {
+					want = VideoFailed
+				}
+				if state != want {
+					t.Fatalf("%s: got %s, want %s", id, state, want)
+				}
+			}
+			for addr, client := range clients {
+				if len(client.deletedVideos) != 0 {
+					t.Fatal("deleted replicas before storage was attempted")
+				}
+				want := 1 + transcodeQueueCapacity
+				if abort || addr == fourthNode {
+					want = 0
+				}
+				if len(client.writeRequests) != want {
+					t.Fatalf("%s got %d writes, want %d", addr, len(client.writeRequests), want)
+				}
+			}
+			if files, err := os.ReadDir(staged); err != nil || len(files) != 0 {
+				t.Fatalf("staging cleanup: %v, %v", files, err)
+			}
+			submitUpload(t, s, "closed", http.StatusServiceUnavailable)
+		})
 	}
 }
-
-type failedUploadMetadata struct {
-	slotMetadata
-	err error
-}
-
-func (m failedUploadMetadata) FailUpload(context.Context, string, int64) error { return m.err }
 
 func TestZeroCountReplicaWriteFailureCleansAllNodes(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -163,7 +222,7 @@ func TestZeroCountReplicaWriteFailureCleansAllNodes(t *testing.T) {
 		cleanup bool
 	}{
 		{"recorded", nil, true},
-		{"metadata unavailable", context.DeadlineExceeded, true},
+		{"metadata unavailable", context.DeadlineExceeded, false},
 		{"reservation replaced", errUploadReservationChanged, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -173,10 +232,12 @@ func TestZeroCountReplicaWriteFailureCleansAllNodes(t *testing.T) {
 				t.Fatal(err)
 			}
 			clients[replicas[0]].writeErr = os.ErrPermission
-			w := httptest.NewRecorder()
-			NewServer(failedUploadMetadata{err: tc.err}, service).handleUpload(w, uploadRequest(t, t.Context(), "clip", nil))
-			if w.Code != http.StatusInternalServerError {
-				t.Fatalf("status %d", w.Code)
+			server, metadata := startUploadTest(t, service)
+			metadata.failErr = tc.err
+			submitUpload(t, server, "clip", http.StatusAccepted)
+			drainUploads(t, server)
+			if !metadata.failureAttempted || tc.cleanup && metadata.status["clip"] != VideoFailed {
+				t.Fatal("failed write did not trigger failure handling")
 			}
 			for _, addr := range replicas {
 				if len(clients[addr].writeRequests) != 1 {

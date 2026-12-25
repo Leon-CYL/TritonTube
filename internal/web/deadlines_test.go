@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -125,60 +124,6 @@ func TestUploadCancellationUnblocksDispatch(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("dispatch blocked after cancellation")
-	}
-}
-
-type uploadReservation struct {
-	VideoMetadataService
-	failed bool
-}
-
-func (*uploadReservation) BeginUpload(context.Context, string) (int64, error) { return 1, nil }
-func (m *uploadReservation) FailUpload(ctx context.Context, _ string, _ int64) error {
-	_, bounded := ctx.Deadline()
-	m.failed = bounded && ctx.Err() == nil
-	return ctx.Err()
-}
-
-func TestRequestCancellationStopsTranscoding(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell")
-	}
-	dir := t.TempDir()
-	marker := filepath.Join(dir, "started")
-	t.Setenv("STARTED", marker)
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if err := os.WriteFile(filepath.Join(dir, "ffmpeg"), []byte("#!/bin/sh\n: > \"$STARTED\"\nexec sleep 10\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	req := uploadRequest(t, ctx, "clip", nil)
-	metadata := &uploadReservation{}
-	s := NewServer(metadata, &recordingContentService{})
-	done := make(chan struct{})
-	go func() { defer close(done); s.handleUpload(httptest.NewRecorder(), req) }()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		if _, err := os.Stat(marker); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("transcoder did not start")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	cancel()
-	select {
-	case <-done:
-		if len(s.ffmpegSlots) != 0 {
-			t.Fatal("canceled transcoder retained its slot")
-		}
-		if !metadata.failed {
-			t.Fatal("failed upload cleanup did not get a live bounded context")
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("transcoder continued after cancellation")
 	}
 }
 

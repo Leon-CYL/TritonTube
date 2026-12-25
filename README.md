@@ -16,7 +16,7 @@ bounded worker pools and batched gRPC calls.
 ```mermaid
 flowchart LR
     U["Browser / HTTP client"] --> W["Web service"]
-    W --> F["FFmpeg"]
+    W --> Q["Upload queue (4 slots)"] --> F["2 transcoding workers (FFmpeg)"]
 
     subgraph E["etcd metadata cluster (3 members)"]
         E1["etcd node 1"]
@@ -38,6 +38,17 @@ flowchart LR
     G --> H
 ```
 
+## Asynchronous uploads
+
+`POST /upload` returns HTTP 202 once the MP4 is staged and queued. Clients can
+disconnect after acceptance. A duplicate ID returns 409. Four slots are shared
+by staging and queued uploads. When full, the server returns 503 with a
+five-second retry delay.
+
+Two workers process jobs independently of HTTP requests. A video becomes
+`READY` only after transcoding and all replica writes succeed. The queue is
+in memory. An abrupt process exit can leave unfinished uploads in `UPLOADING`.
+
 ## Migration safety and limitations
 
 Each file has three distinct physical replicas. Reads try the primary first
@@ -56,8 +67,9 @@ destination copies may remain. If the commit outcome is uncertain, restart
 the coordinator once etcd is reachable. A permanently failed member requires
 manual recovery. There is no background repair or garbage collection.
 
-Failed-upload cleanup attempts deletion on every current member, even if no
-logical writes were acknowledged. Cleanup is best effort. Unreachable or
+If storage was attempted, workers request deletion on every current member
+only after etcd confirms the failed upload. An unconfirmed failure preserves
+replicas for manual review. Cleanup is best effort. Unreachable or
 removed nodes and late RPC completions can leave orphaned files. Check that
 timed-out deletions have finished before reusing those paths.
 

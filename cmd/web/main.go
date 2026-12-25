@@ -154,6 +154,7 @@ func run() error {
 		return fmt.Errorf("listen for HTTP on %s: %w", listenAddr, err)
 	}
 	defer lis.Close()
+	server.StartTranscodeWorkers()
 
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -188,10 +189,25 @@ func run() error {
 
 	// Failed uploads may still need storage and metadata after a forced close.
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 40*time.Second)
-	defer cleanupCancel()
+
 	if err := server.WaitForHandlers(cleanupCtx); err != nil {
 		log.Printf("Request cleanup timed out: %v", err)
+		if err := server.ForceClose(); err != nil {
+			log.Printf("HTTP force close failed: %v", err)
+		}
+		// Keep dependencies alive until every handler has released its reservation.
+		server.WaitForHandlers(context.Background())
 	}
+	cleanupCancel()
+
+	workerCtx, workerCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+
+	if err := server.StopTranscodeWorkers(workerCtx); err != nil {
+		log.Printf("Transcoding worker shutdown: %v", err)
+	}
+
+	workerCancel()
+
 	<-grpcDone
 
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) && !errors.Is(serveErr, grpc.ErrServerStopped) {

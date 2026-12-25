@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -32,16 +31,17 @@ const (
 )
 
 type server struct {
-	Addr     string
-	Port     int
-	jobQueue *transcodeQueue
+	Addr         string
+	Port         int
+	jobQueue     *transcodeQueue
+	workerCancel context.CancelFunc
+	workerDone   chan struct{}
 
 	metadataService VideoMetadataService
 	contentService  VideoContentService
 
-	ffmpegSlots chan struct{}
-	mux         *http.ServeMux
-	httpServer  *http.Server
+	mux        *http.ServeMux
+	httpServer *http.Server
 
 	requestMu sync.Mutex
 	requestWG sync.WaitGroup
@@ -67,7 +67,6 @@ func NewServer(
 		metadataService: metadataService,
 		contentService:  contentService,
 		mux:             mux,
-		ffmpegSlots:     make(chan struct{}, maxConcurrentFFmpeg),
 		jobQueue:        newTranscodeQueue(transcodeQueueCapacity),
 	}
 	mux.HandleFunc("/upload", s.handleUpload)
@@ -202,6 +201,20 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.jobQueue.tryReserve() {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "Transcoding queue is full or unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	submitted := false
+
+	defer func() {
+		if !submitted {
+			s.jobQueue.release()
+		}
+	}()
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize+1024*1024)
 
 	if err := r.ParseMultipartForm(maxMultipartMemory); err != nil {
@@ -214,6 +227,10 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 		http.Error(w, "Invalid multipart form", http.StatusBadRequest)
 		return
+	}
+
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
 	}
 
 	file, header, err := r.FormFile("file")
@@ -250,42 +267,17 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	totalCheckTime := time.Since(start)
 	log.Printf("Metadata duplicate check time: %.3f ms", durationMilliseconds(totalCheckTime))
 
-	completed := false
-	storageFailed := false
-
 	defer func() {
-		if completed {
+		if submitted {
 			return
 		}
 
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), metadataTimeout)
+		defer cancel()
 
-		err := s.metadataService.FailUpload(
-			ctx,
-			videoId,
-			revision,
-		)
-
-		cancel()
-
-		if err != nil {
+		if err := s.metadataService.FailUpload(ctx, videoId, revision); err != nil {
 			log.Printf("Failed to update upload status: %v", err)
-			// A failed batch may have written replicas even with zero acknowledgments.
-			// Never delete a replacement upload or a possibly committed upload.
-			if !storageFailed || errors.Is(err, errUploadReservationChanged) {
-				return
-			}
 		}
-
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
-		defer cancelCleanup()
-
-		if err := s.contentService.DeleteVideo(cleanupCtx, videoId); err != nil {
-			log.Printf("Cleanup incomplete for video %s: %v", videoId, err)
-			return
-		}
-
-		log.Printf("Deleted segments from failed upload: %s", videoId)
 	}()
 
 	uploadDir, err := os.MkdirTemp("", "tritontube-upload-*")
@@ -295,8 +287,10 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer func() {
-		if err := os.RemoveAll(uploadDir); err != nil {
-			log.Printf("Failed to remove upload directory %s: %v", uploadDir, err)
+		if !submitted {
+			if err := os.RemoveAll(uploadDir); err != nil {
+				log.Printf("Failed to remove upload directory %s: %v", uploadDir, err)
+			}
 		}
 	}()
 
@@ -306,10 +300,10 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unable to save file", http.StatusInternalServerError)
 		return
 	}
-	defer dest.Close()
 
 	start = time.Now()
 	_, err = io.Copy(dest, file)
+	closeErr := dest.Close()
 	if err != nil {
 		http.Error(w, "Error saving file", http.StatusInternalServerError)
 		return
@@ -317,112 +311,34 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	totalCopyTime := time.Since(start)
 	log.Printf("MP4 file copy time: %.3f ms", durationMilliseconds(totalCopyTime))
 
-	if err := dest.Close(); err != nil {
+	if closeErr != nil {
 		http.Error(w, "Error closing uploaded file", http.StatusInternalServerError)
 		return
 	}
 
-	dashDir := filepath.Join(uploadDir, "dash")
-
-	if err := os.MkdirAll(dashDir, os.ModePerm); err != nil {
-		http.Error(w, "Unable to create DASH directory", http.StatusInternalServerError)
+	if r.Context().Err() != nil {
 		return
 	}
 
-	manifestPath := filepath.Join(dashDir, "manifest.mpd")
-
-	cmd := exec.CommandContext(r.Context(), "ffmpeg",
-		"-i", videoPath, // input file
-		"-c:v", "libx264", // video codec
-		"-preset", "veryfast", // faster software encoding
-		"-threads", "2", // limit CPU usage on local machines
-		"-c:a", "aac", // audio codec
-		"-bf", "1", // max 1 B-frame
-		"-keyint_min", "120", // minimum keyframe interval
-		"-g", "120", // keyframe every 120 frames
-		"-sc_threshold", "0", // scene change threshold
-		"-b:v", "3000k", // video bitrate
-		"-b:a", "128k", // audio bitrate
-		"-f", "dash", // DASH format
-		"-use_timeline", "1", // use timeline
-		"-use_template", "1", // use template
-		"-init_seg_name", "init-$RepresentationID$.m4s", // init segment naming
-		"-media_seg_name", "chunk-$RepresentationID$-$Number%05d$.m4s", // media segment naming
-		"-seg_duration", "4", // segment duration in seconds
-		manifestPath, // output manifest file path
-	)
-
-	waitStart := time.Now()
-	select {
-	case s.ffmpegSlots <- struct{}{}:
-	case <-r.Context().Done():
-		return
+	job := transcodeJob{
+		videoID:   videoId,
+		revision:  revision,
+		uploadDir: uploadDir,
+		videoPath: videoPath,
+		queuedAt:  time.Now(),
 	}
-	log.Printf("FFmpeg queue wait time: %.3f ms", durationMilliseconds(time.Since(waitStart)))
 
-	start = time.Now()
-	output, err := func() ([]byte, error) {
-		defer func() { <-s.ffmpegSlots }()
-		return cmd.CombinedOutput()
-	}()
-	totalFFmpegTime := time.Since(start)
-	log.Printf("FFmpeg transcoding time: %.3f ms", durationMilliseconds(totalFFmpegTime))
-	if err != nil {
-		log.Printf("FFmpeg failed: %v\n%s", err, output)
-		http.Error(w, "Error generating DASH content", http.StatusInternalServerError)
+	if !s.jobQueue.submit(job) {
+		http.Error(w, "Transcoding queue is closed", http.StatusServiceUnavailable)
 		return
 	}
 
-	start = time.Now()
-	entries, err := os.ReadDir(dashDir)
-	if err != nil {
-		writeServiceError(w, r, "Scan DASH directory", err)
-		return
-	}
-	totalScanTime := time.Since(start)
-	log.Printf("DASH files scan time: %.3f ms", durationMilliseconds(totalScanTime))
+	submitted = true
 
-	start = time.Now()
-	fileCount, expectedCount, uploadErr := s.storeDASHFiles(r.Context(), videoId, dashDir, entries)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusAccepted)
 
-	if uploadErr != nil {
-		storageFailed = true
-		writeServiceError(w, r, "Storage upload", uploadErr)
-		return
-	}
-	if expectedCount == 0 {
-		http.Error(w, "No DASH files were generated", http.StatusInternalServerError)
-		return
-	}
-	if fileCount != expectedCount {
-		log.Printf("Only %d/%d files were written to storage", fileCount, expectedCount)
-		http.Error(w, "Failed to store all DASH files", http.StatusInternalServerError)
-		return
-	}
-
-	totalWriteTime := time.Since(start)
-	log.Printf(
-		"DASH storage time: video=%s files=%d duration=%.3f ms",
-		videoId,
-		fileCount,
-		durationMilliseconds(totalWriteTime),
-	)
-
-	// Create video metadata
-	start = time.Now()
-	err = s.metadataService.CompleteUpload(r.Context(), videoId, revision)
-	if err != nil {
-		writeServiceError(w, r, "Complete upload", err)
-		return
-	}
-	totalMetadataTime := time.Since(start)
-	log.Printf("Metadata create time: %.3f ms", durationMilliseconds(totalMetadataTime))
-	completed = true
-
-	log.Printf("File successfully uploaded: %s\n", header.Filename)
-	log.Printf("DASH content generated at: %s\n", manifestPath)
-
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	fmt.Fprintf(w, "Video %s accepted for transcoding\n", videoId)
 }
 
 // storeDASHFiles uses a fixed-size worker pool. Each job reads a small group of
