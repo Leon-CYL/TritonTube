@@ -249,6 +249,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	log.Printf("Metadata duplicate check time: %.3f ms", durationMilliseconds(totalCheckTime))
 
 	completed := false
+	storageFailed := false
 
 	defer func() {
 		if completed {
@@ -267,7 +268,11 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 		if err != nil {
 			log.Printf("Failed to update upload status: %v", err)
-			return
+			// A failed batch may have written replicas even with zero acknowledgments.
+			// Never delete a replacement upload or a possibly committed upload.
+			if !storageFailed || errors.Is(err, errUploadReservationChanged) {
+				return
+			}
 		}
 
 		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
@@ -379,6 +384,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	fileCount, expectedCount, uploadErr := s.storeDASHFiles(r.Context(), videoId, dashDir, entries)
 
 	if uploadErr != nil {
+		storageFailed = true
 		writeServiceError(w, r, "Storage upload", uploadErr)
 		return
 	}

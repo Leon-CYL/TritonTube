@@ -63,23 +63,21 @@ func TestSerializedBatchLimits(t *testing.T) {
 }
 
 func TestOversizedMigrationResponseKeepsRing(t *testing.T) {
-	const source = "a:9001"
-	const destination = "b:9002"
-	s := NewNetworkVideoContentService([]string{source, destination})
+	entry := migrationEntryForOwner(t, fourthNode, expandedNodes)
 	// The file grew after discovery. Its declared size still fits.
-	entry := migrationEntryForOwner(t, source, []string{source, destination})
 	entry.SizeBytes = 1
 	entry.Data = make([]byte, storageBatchMaxBytes)
-	dst := &fakeStorageRPCClient{}
-	configureMigrationFakes(t, s, map[string]*fakeStorageRPCClient{
-		source:      {readResponse: &proto.BatchReadResponse{Entries: []*proto.FileEntry{entry}}},
-		destination: dst,
-	})
-	resp, err := s.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: source})
-	if err == nil || !strings.Contains(err.Error(), "exceeds batch size limit") || resp.GetMigratedFileCount() != 0 || len(dst.writeRequests) != 0 {
-		t.Fatalf("unexpected migration result: %v, %v, %d writes", resp, err, len(dst.writeRequests))
+	s, clients := replicaFixture(t, expandedNodes, []*proto.FileEntry{entry})
+	resp, err := s.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: fourthNode})
+	if err == nil || !strings.Contains(err.Error(), "exceeds batch size limit") || resp.GetMigratedFileCount() != 0 {
+		t.Fatalf("unexpected migration result: %v, %v", resp, err)
 	}
-	if _, ok := s.storageServers[source]; !ok || len(s.storageServers) != 2 || s.FindStorageAddr(entry.VideoId+"/"+entry.Filename) != source {
+	for _, c := range clients {
+		if len(c.writeRequests) != 0 {
+			t.Fatal("oversized batch was sent")
+		}
+	}
+	if _, ok := s.storageServers[fourthNode]; !ok || len(s.storageServers) != 4 || s.FindStorageAddr(entry.VideoId+"/"+entry.Filename) != fourthNode {
 		t.Fatalf("ring changed: %v", s.storageServers)
 	}
 }

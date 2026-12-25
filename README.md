@@ -40,20 +40,26 @@ flowchart LR
 
 ## Migration safety and limitations
 
-Membership changes wait for active storage operations and block new reads and
-writes. The web server checks each returned file identifier in request order
-and verifies destination write counts before publishing the new ring. These
-checks do not verify file contents.
+Each file has three distinct physical replicas. Reads try the primary first
+and can fall back to another copy on failure or CRC32C mismatch. Use a fresh
+cluster or backfill legacy files before changing membership.
 
-Membership is still in memory. Automatic deletion of obsolete source files
-stays disabled until Stage 4 persists membership. A failed migration leaves
-the old ring in place and may leave extra destination copies. Verify the
-authoritative owner and its copy before manually removing any files.
+Membership changes block storage operations while the coordinator inventories
+all current members. For each discovered file it requires all three assigned
+copies to be listed. Only transferred files are read and verified with CRC32C.
+The coordinator checks file identities and write counts, saves membership in
+etcd, publishes the ring, then deletes obsolete copies. Migration counts
+measure physical copies transferred. At least three nodes must remain.
 
-There is no persistent migration transaction log, crash recovery for in-flight
-migrations, automatic rollback of destination copies, background garbage
-collection or automatic deletion retry. A timed-out RPC may still finish on
-the remote node.
+A copy failure leaves the old membership and source files intact. Extra
+destination copies may remain. If the commit outcome is uncertain, restart
+the coordinator once etcd is reachable. A permanently failed member requires
+manual recovery. There is no background repair or garbage collection.
+
+Failed-upload cleanup attempts deletion on every current member, even if no
+logical writes were acknowledged. Cleanup is best effort. Unreachable or
+removed nodes and late RPC completions can leave orphaned files. Check that
+timed-out deletions have finished before reusing those paths.
 
 ## Performance
 

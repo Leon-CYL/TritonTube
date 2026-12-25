@@ -279,6 +279,8 @@ type fakeStorageRPCClient struct {
 	deleteRequests []*proto.DeleteFilesRequest
 	deleteErr      error
 	unexpectedRead *proto.BatchReadResponse
+	batchReadErr   error
+	deletedVideos  []string
 }
 
 func (client *fakeStorageRPCClient) DeleteFiles(ctx context.Context, req *proto.DeleteFilesRequest, _ ...grpc.CallOption) (*proto.DeleteFilesResponse, error) {
@@ -291,7 +293,8 @@ func (client *fakeStorageRPCClient) DeleteFiles(ctx context.Context, req *proto.
 	return &proto.DeleteFilesResponse{Cnt: uint32(len(req.Requests))}, ctx.Err()
 }
 
-func (client *fakeStorageRPCClient) DeleteVideo(ctx context.Context, _ *proto.DeleteVideoRequest, _ ...grpc.CallOption) (*proto.DeleteVideoResponse, error) {
+func (client *fakeStorageRPCClient) DeleteVideo(ctx context.Context, req *proto.DeleteVideoRequest, _ ...grpc.CallOption) (*proto.DeleteVideoResponse, error) {
+	client.deletedVideos = append(client.deletedVideos, req.VideoId)
 	return &proto.DeleteVideoResponse{}, ctx.Err()
 }
 
@@ -327,6 +330,9 @@ func (client *fakeStorageRPCClient) ReadFiles(
 	request *proto.BatchReadRequest,
 	_ ...grpc.CallOption,
 ) (*proto.BatchReadResponse, error) {
+	if client.batchReadErr != nil {
+		return nil, client.batchReadErr
+	}
 	if client.unexpectedRead != nil {
 		return client.unexpectedRead, nil
 	}
@@ -492,288 +498,6 @@ func TestAddNodeRejectsDuplicate(t *testing.T) {
 	}
 }
 
-func TestAddNodeCopiesOnlyReassignedFiles(t *testing.T) {
-	const sourceAddress = "node-a:9001"
-	const destinationAddress = "node-d:9004"
-
-	entries := make([]*proto.FileEntry, 0, 100)
-	for i := 0; i < 100; i++ {
-		entries = append(entries, &proto.FileEntry{
-			VideoId:  fmt.Sprintf("video-%d", i),
-			Filename: "segment.m4s",
-			Data:     []byte(fmt.Sprintf("data-%d", i)),
-		})
-	}
-
-	source := &fakeStorageRPCClient{
-		readResponse: &proto.BatchReadResponse{Entries: entries},
-	}
-	destination := &fakeStorageRPCClient{}
-	service := NewNetworkVideoContentService([]string{sourceAddress})
-	configureMigrationFakes(t, service, map[string]*fakeStorageRPCClient{
-		sourceAddress:      source,
-		destinationAddress: destination,
-	})
-
-	proposed := NewNetworkVideoContentService([]string{sourceAddress, destinationAddress})
-	expected := make(map[string]bool)
-	for _, entry := range entries {
-		key := entry.VideoId + "/" + entry.Filename
-		if proposed.FindStorageAddr(key) == destinationAddress {
-			expected[key] = true
-		}
-	}
-	if len(expected) == 0 {
-		t.Fatal("test data produced no files assigned to the destination")
-	}
-
-	response, err := service.AddNode(t.Context(), &proto.AddNodeRequest{NodeAddress: destinationAddress})
-	if err != nil {
-		t.Fatalf("AddNode failed: %v", err)
-	}
-	if response.MigratedFileCount != int32(len(expected)) {
-		t.Fatalf("migrated count = %d, want %d", response.MigratedFileCount, len(expected))
-	}
-	writtenRequests := 0
-	for _, request := range destination.writeRequests {
-		writtenRequests += len(request.Entries)
-	}
-	if writtenRequests != len(expected) {
-		t.Fatalf("destination batch entries = %d, want %d", writtenRequests, len(expected))
-	}
-
-	for _, request := range destination.writeRequests {
-		for _, entry := range request.Entries {
-			key := entry.VideoId + "/" + entry.Filename
-			if !expected[key] {
-				t.Fatalf("AddNode copied file not assigned to destination: %s", key)
-			}
-			delete(expected, key)
-		}
-	}
-	if len(expected) != 0 {
-		t.Fatalf("AddNode omitted %d reassigned files", len(expected))
-	}
-	if _, exists := service.storageServers[destinationAddress]; !exists {
-		t.Fatal("destination was not published after successful migration")
-	}
-}
-
-func TestAddNodeWithNoFilesToMove(t *testing.T) {
-	const sourceAddress = "node-a:9001"
-	const destinationAddress = "node-d:9004"
-
-	source := &fakeStorageRPCClient{
-		readResponse: &proto.BatchReadResponse{},
-	}
-	destination := &fakeStorageRPCClient{}
-	service := NewNetworkVideoContentService([]string{sourceAddress})
-	configureMigrationFakes(t, service, map[string]*fakeStorageRPCClient{
-		sourceAddress:      source,
-		destinationAddress: destination,
-	})
-
-	response, err := service.AddNode(t.Context(), &proto.AddNodeRequest{NodeAddress: destinationAddress})
-	if err != nil {
-		t.Fatalf("AddNode failed: %v", err)
-	}
-	if response.MigratedFileCount != 0 {
-		t.Fatalf("migrated count = %d, want 0", response.MigratedFileCount)
-	}
-	if len(destination.writeRequests) != 0 {
-		t.Fatalf("empty migration made %d WriteFile calls, want 0", len(destination.writeRequests))
-	}
-	if _, exists := service.storageServers[destinationAddress]; !exists {
-		t.Fatal("destination was not published after empty migration")
-	}
-}
-
-func TestAddNodeFailureKeepsOldRing(t *testing.T) {
-	const sourceAddress = "node-a:9001"
-	const destinationAddress = "node-d:9004"
-	migrationErr := errors.New("migration failed")
-
-	tests := []struct {
-		name        string
-		source      *fakeStorageRPCClient
-		destination *fakeStorageRPCClient
-	}{
-		{
-			name: "source read failure",
-			source: &fakeStorageRPCClient{
-				readErr: migrationErr,
-			},
-			destination: &fakeStorageRPCClient{},
-		},
-		{
-			name: "destination write failure",
-			source: &fakeStorageRPCClient{
-				readResponse: &proto.BatchReadResponse{Entries: []*proto.FileEntry{
-					migrationEntryForOwner(t, destinationAddress, []string{sourceAddress, destinationAddress}),
-				}},
-			},
-			destination: &fakeStorageRPCClient{writeErr: migrationErr},
-		},
-		{
-			name: "partial destination write",
-			source: &fakeStorageRPCClient{
-				readResponse: &proto.BatchReadResponse{Entries: []*proto.FileEntry{
-					migrationEntryForOwner(t, destinationAddress, []string{sourceAddress, destinationAddress}),
-				}},
-			},
-			destination: &fakeStorageRPCClient{
-				writeResponse: &proto.BatchWriteResponse{Cnt: 0},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			service := NewNetworkVideoContentService([]string{sourceAddress})
-			oldRing := append([]virtualNode(nil), service.ring...)
-			oldServers := cloneStorageServers(service.storageServers)
-			configureMigrationFakes(t, service, map[string]*fakeStorageRPCClient{
-				sourceAddress:      tt.source,
-				destinationAddress: tt.destination,
-			})
-
-			_, err := service.AddNode(t.Context(), &proto.AddNodeRequest{NodeAddress: destinationAddress})
-			if status.Code(err) != codes.Internal {
-				t.Fatalf("want Internal, got %v", err)
-			}
-			if !reflect.DeepEqual(service.ring, oldRing) {
-				t.Fatalf("virtual ring changed after failure: got %v want %v", service.ring, oldRing)
-			}
-			if !reflect.DeepEqual(service.storageServers, oldServers) {
-				t.Fatalf("storage servers changed after failure: got %v want %v", service.storageServers, oldServers)
-			}
-		})
-	}
-}
-
-func TestRemoveNodeMigratesAllFilesBeforePublishingRing(t *testing.T) {
-	const sourceAddress = "node-a:9001"
-	const destinationAddress = "node-b:9002"
-
-	entries := migrationEntriesForOwner(t, sourceAddress, []string{sourceAddress, destinationAddress}, 2)
-	source := &fakeStorageRPCClient{
-		readResponse: &proto.BatchReadResponse{Entries: entries},
-	}
-	destination := &fakeStorageRPCClient{}
-	service := NewNetworkVideoContentService([]string{sourceAddress, destinationAddress})
-	configureMigrationFakes(t, service, map[string]*fakeStorageRPCClient{
-		sourceAddress:      source,
-		destinationAddress: destination,
-	})
-
-	response, err := service.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: sourceAddress})
-	if err != nil {
-		t.Fatalf("RemoveNode failed: %v", err)
-	}
-	if response.MigratedFileCount != int32(len(entries)) {
-		t.Fatalf("migrated count = %d, want %d", response.MigratedFileCount, len(entries))
-	}
-	writtenRequests := 0
-	for _, request := range destination.writeRequests {
-		writtenRequests += len(request.Entries)
-	}
-	if writtenRequests != len(entries) {
-		t.Fatalf("destination did not receive all files: %+v", destination.writeRequests)
-	}
-	if _, exists := service.storageServers[destinationAddress]; !exists {
-		t.Fatal("destination node missing")
-	}
-	if len(service.storageServers) != 1 || len(service.ring) != virtualNodesPerNode || service.ring[0].addr != destinationAddress {
-		t.Fatalf("ring after removal = %v / %v", service.ring, service.storageServers)
-	}
-}
-
-func TestRemoveNodeFailureKeepsOldRing(t *testing.T) {
-	const sourceAddress = "node-a:9001"
-	const destinationAddress = "node-b:9002"
-
-	migrationEntry := migrationEntryForOwner(t, sourceAddress, []string{sourceAddress, destinationAddress})
-
-	tests := []struct {
-		name        string
-		source      *fakeStorageRPCClient
-		destination *fakeStorageRPCClient
-	}{
-		{
-			name: "source read failure",
-			source: &fakeStorageRPCClient{
-				readErr: errors.New("read failed"),
-			},
-			destination: &fakeStorageRPCClient{},
-		},
-		{
-			name: "destination write failure",
-			source: &fakeStorageRPCClient{
-				readResponse: &proto.BatchReadResponse{Entries: []*proto.FileEntry{migrationEntry}},
-			},
-			destination: &fakeStorageRPCClient{
-				writeErr: errors.New("write failed"),
-			},
-		},
-		{
-			name: "partial destination write",
-			source: &fakeStorageRPCClient{
-				readResponse: &proto.BatchReadResponse{Entries: []*proto.FileEntry{migrationEntry}},
-			},
-			destination: &fakeStorageRPCClient{
-				writeResponse: &proto.BatchWriteResponse{Cnt: 0},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			service := NewNetworkVideoContentService([]string{sourceAddress, destinationAddress})
-			oldRing := append([]virtualNode(nil), service.ring...)
-			oldServers := cloneStorageServers(service.storageServers)
-			configureMigrationFakes(t, service, map[string]*fakeStorageRPCClient{
-				sourceAddress:      tt.source,
-				destinationAddress: tt.destination,
-			})
-
-			_, err := service.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: sourceAddress})
-			if status.Code(err) != codes.Internal {
-				t.Fatalf("want Internal, got %v", err)
-			}
-			if !reflect.DeepEqual(service.ring, oldRing) ||
-				!reflect.DeepEqual(service.storageServers, oldServers) {
-				t.Fatal("ring changed after failed removal")
-			}
-		})
-	}
-}
-
-func TestRemoveEmptyNode(t *testing.T) {
-	const sourceAddress = "node-a:9001"
-	const destinationAddress = "node-b:9002"
-
-	source := &fakeStorageRPCClient{
-		readResponse: &proto.BatchReadResponse{},
-	}
-	destination := &fakeStorageRPCClient{}
-	service := NewNetworkVideoContentService([]string{sourceAddress, destinationAddress})
-	configureMigrationFakes(t, service, map[string]*fakeStorageRPCClient{
-		sourceAddress:      source,
-		destinationAddress: destination,
-	})
-
-	response, err := service.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: sourceAddress})
-	if err != nil {
-		t.Fatalf("RemoveNode failed: %v", err)
-	}
-	if response.MigratedFileCount != 0 {
-		t.Fatalf("migrated count = %d, want 0", response.MigratedFileCount)
-	}
-	if len(destination.writeRequests) != 0 {
-		t.Fatalf("empty removal made %d WriteFile calls, want 0", len(destination.writeRequests))
-	}
-}
-
 func TestAddNodeUnreachableDestinationKeepsOldRing(t *testing.T) {
 	const sourceAddress = "node-a:9001"
 	const destinationAddress = "node-d:9004"
@@ -799,8 +523,8 @@ func TestAddNodeUnreachableDestinationKeepsOldRing(t *testing.T) {
 }
 
 func TestRemoveNodeValidation(t *testing.T) {
-	t.Run("last node", func(t *testing.T) {
-		service := NewNetworkVideoContentService([]string{"node-a:9001"})
+	t.Run("minimum replicas", func(t *testing.T) {
+		service := NewNetworkVideoContentService(testStorageNodes)
 		_, err := service.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: "node-a:9001"})
 		if status.Code(err) != codes.FailedPrecondition {
 			t.Fatalf("want FailedPrecondition, got %v", err)
@@ -978,109 +702,6 @@ func TestAddFirstNodeCanceledDuringDial(t *testing.T) {
 	}
 	if len(service.ring) != 0 || len(service.storageServers) != 0 {
 		t.Fatal("canceled first node was published")
-	}
-}
-
-func TestVirtualNodeMigrationRoundTrip(t *testing.T) {
-	const added = "node-d:9004"
-	service := NewNetworkVideoContentService(testStorageNodes)
-	expanded := NewNetworkVideoContentService(appendCopy(testStorageNodes, added))
-	clients := make(map[string]*fakeStorageRPCClient)
-	for _, addr := range appendCopy(testStorageNodes, added) {
-		clients[addr] = &fakeStorageRPCClient{readResponse: &proto.BatchReadResponse{}}
-	}
-	configureMigrationFakes(t, service, clients)
-	// Select one reassigned key from each physical source.
-	for i := 0; i < 10000; i++ {
-		video := fmt.Sprintf("video-%d", i)
-		key := video + "/chunk"
-		owner := service.FindStorageAddr(key)
-		listing := clients[owner].readResponse
-		if len(listing.Entries) == 0 && expanded.FindStorageAddr(key) == added {
-			listing.Entries = append(listing.Entries, &proto.FileEntry{VideoId: video, Filename: "chunk", Data: []byte(video)})
-		}
-	}
-	add, err := service.AddNode(t.Context(), &proto.AddNodeRequest{NodeAddress: added})
-	if err != nil || int(add.GetMigratedFileCount()) != len(testStorageNodes) {
-		t.Fatalf("add: %v, %v", add, err)
-	}
-	for _, req := range clients[added].writeRequests {
-		clients[added].readResponse.Entries = append(clients[added].readResponse.Entries, req.Entries...)
-	}
-	remove, err := service.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: added})
-	if err != nil || remove.GetMigratedFileCount() != add.GetMigratedFileCount() {
-		t.Fatalf("remove: %v, %v", remove, err)
-	}
-	for _, addr := range testStorageNodes {
-		c := clients[addr]
-		if len(c.writeRequests) != 1 || !reflect.DeepEqual(c.writeRequests[0].Entries, c.readResponse.Entries) {
-			t.Fatalf("original files were not restored to %s", addr)
-		}
-	}
-}
-
-func TestMigrationRejectsUnexpectedFiles(t *testing.T) {
-	nodes := testStorageNodes[:2]
-	entries := migrationEntriesForOwner(t, nodes[0], nodes, 2)
-	for name, returned := range map[string][]*proto.FileEntry{
-		"reordered":      {entries[1], entries[0]},
-		"nil":            {nil, entries[1]},
-		"wrong filename": {{VideoId: entries[0].VideoId, Filename: "wrong"}, entries[1]},
-	} {
-		t.Run(name, func(t *testing.T) {
-			s := NewNetworkVideoContentService(nodes)
-			source := &fakeStorageRPCClient{readResponse: &proto.BatchReadResponse{Entries: entries}, unexpectedRead: &proto.BatchReadResponse{Entries: returned}}
-			dest := &fakeStorageRPCClient{}
-			configureMigrationFakes(t, s, map[string]*fakeStorageRPCClient{nodes[0]: source, nodes[1]: dest})
-			oldRing := append([]virtualNode(nil), s.ring...)
-			_, err := s.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: nodes[0]})
-			if status.Code(err) != codes.DataLoss {
-				t.Fatalf("want DataLoss, got %v", err)
-			}
-			if !reflect.DeepEqual(oldRing, s.ring) || len(source.deleteRequests) != 0 || len(dest.writeRequests) != 0 {
-				t.Fatal("unexpected files affected placement or storage")
-			}
-		})
-	}
-}
-
-func TestObsoleteFilesRequireAcknowledgment(t *testing.T) {
-	nodes := testStorageNodes[:2]
-	s := NewNetworkVideoContentService(nodes)
-	entries := migrationEntriesForOwner(t, nodes[0], nodes, storageBatchSize+1)
-	source := &fakeStorageRPCClient{readResponse: &proto.BatchReadResponse{Entries: entries}}
-	dest := &fakeStorageRPCClient{writeErr: errors.New("write failed")}
-	configureMigrationFakes(t, s, map[string]*fakeStorageRPCClient{nodes[0]: source, nodes[1]: dest})
-	obsolete := make(map[string][]*proto.ReadRequest)
-	proposed := NewNetworkVideoContentService(nodes[1:]).ring
-	if _, err := s.migrateSource(t.Context(), nodes[0], s.ring, proposed, obsolete); err == nil || len(obsolete) != 0 || len(source.deleteRequests) != 0 {
-		t.Fatalf("failed migration: %v, obsolete %v", err, obsolete)
-	}
-	dest.writeErr = nil
-	if _, err := s.migrateSource(t.Context(), nodes[0], s.ring, proposed, obsolete); err != nil {
-		t.Fatal(err)
-	}
-	if len(obsolete[nodes[0]]) != len(entries) {
-		t.Fatalf("obsolete: %v", obsolete)
-	}
-	for i, req := range obsolete[nodes[0]] {
-		if req.VideoId != entries[i].VideoId || req.Filename != entries[i].Filename {
-			t.Fatalf("wrong obsolete file: %v", req)
-		}
-	}
-	if _, err := s.RemoveNode(t.Context(), &proto.RemoveNodeRequest{NodeAddress: nodes[0]}); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(s.ring, proposed) || len(source.deleteRequests) != 0 {
-		t.Fatal("expected new ring with source copies retained")
-	}
-	// Exercise the future cleanup path explicitly, without enabling it in production.
-	s.membershipMu.Lock()
-	defer s.membershipMu.Unlock()
-	source.deleteErr = errors.New("delete failed")
-	err := s.cleanupObsoleteFiles(t.Context(), obsolete)
-	if !errors.Is(err, source.deleteErr) || len(source.deleteRequests) != 2 || len(source.deleteRequests[0].Requests) != storageBatchSize || len(source.deleteRequests[1].Requests) != 1 {
-		t.Fatalf("cleanup did not attempt both batches: %v", err)
 	}
 }
 

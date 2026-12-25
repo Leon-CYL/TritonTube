@@ -97,3 +97,24 @@ func findReplicaAddrs(key string, ring []virtualNode) ([]string, error) {
 
 	return replicas, nil
 }
+
+func containsAddr(addresses []string, target string) bool {
+	for _, addr := range addresses {
+		if addr == target {
+			return true
+		}
+	}
+	return false
+}
+
+func replicaDifference(a, b []string) []string {
+	result := make([]string, 0, len(a))
+
+	for _, addr := range a {
+		if !containsAddr(b, addr) {
+			result = append(result, addr)
+		}
+	}
+
+	return result
+}

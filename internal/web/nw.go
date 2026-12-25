@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -478,49 +477,34 @@ func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr
 	ns.mu.RUnlock()
 	_, exists := currentServers[addr]
 	proposedServers := cloneStorageServers(currentServers)
-	sources := []string{addr}
+
 	if adding {
 		if exists {
 			return 0, status.Errorf(codes.AlreadyExists, "storage node %s already exists", addr)
 		}
-
 		_, closeClient, err := ns.dialNode(ctx, addr)
 		if err != nil {
 			return 0, err
 		}
-
 		closeClient()
 		proposedServers[addr] = struct{}{}
-		// Each virtual point can take files from a different physical node.
-		sources = make([]string, 0, len(currentServers))
-		for source := range currentServers {
-			sources = append(sources, source)
-		}
-		sort.Strings(sources)
 	} else {
-
 		if !exists {
 			return 0, status.Errorf(codes.NotFound, "storage node %s does not exist", addr)
 		}
 
-		if len(currentServers) <= 1 {
-			return 0, status.Error(codes.FailedPrecondition, "cannot remove the last storage node")
+		if len(currentServers)-1 < replicationFactor {
+			return 0, status.Errorf(codes.FailedPrecondition, "at least %d storage nodes must remain", replicationFactor)
 		}
+
 		delete(proposedServers, addr)
 	}
 
 	proposedRing := buildHashRing(proposedServers)
-	total := 0
 	obsolete := make(map[string][]*proto.ReadRequest)
-	for _, source := range sources {
-		if err := ctx.Err(); err != nil {
-			return total, err
-		}
-		written, err := ns.migrateSource(ctx, source, currentRing, proposedRing, obsolete)
-		total += written
-		if err != nil {
-			return total, err
-		}
+	total, err := ns.migrateReplicas(ctx, currentServers, currentRing, proposedRing, obsolete)
+	if err != nil {
+		return total, err
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -588,6 +572,142 @@ func (ns *NetworkVideoContentService) cleanupObsoleteFiles(ctx context.Context, 
 		}
 	}
 	return result
+}
+
+func (ns *NetworkVideoContentService) listMigrationEntries(ctx context.Context, addr string) ([]*proto.FileEntry, error) {
+	client, closeClient, err := ns.dialNode(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	defer closeClient()
+
+	rpcCtx, cancel := context.WithTimeout(ctx, migrationRPCTimeout)
+	defer cancel()
+
+	response, err := client.ListFiles(rpcCtx, &proto.BatchReadRequest{})
+	if err != nil {
+		return nil, err
+	}
+
+	if response == nil {
+		return nil, errors.New("storage node returned an empty response")
+	}
+
+	return response.Entries, nil
+}
+
+func (ns *NetworkVideoContentService) migrateReplicas(
+	ctx context.Context,
+	currentServers map[string]struct{},
+	currentRing, proposedRing []virtualNode,
+	obsolete map[string][]*proto.ReadRequest,
+) (int, error) {
+	// File key -> physical node -> file metadata.
+	inventory := make(map[string]map[string]*proto.FileEntry)
+
+	for addr := range currentServers {
+		entries, err := ns.listMigrationEntries(ctx, addr)
+		if err != nil {
+			return 0, err
+		}
+
+		for _, entry := range entries {
+			if entry == nil {
+				return 0, errors.New("missing file entry")
+			}
+
+			key := entry.VideoId + "/" + entry.Filename
+
+			if inventory[key] == nil {
+				inventory[key] = make(map[string]*proto.FileEntry)
+			}
+
+			inventory[key][addr] = entry
+		}
+	}
+
+	// Source address -> destination address -> files.
+	grouped := make(map[string]map[string][]*proto.FileEntry)
+
+	for key, copies := range inventory {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+
+		oldReplicas, err := findReplicaAddrs(key, currentRing)
+		if err != nil {
+			return 0, err
+		}
+
+		newReplicas, err := findReplicaAddrs(key, proposedRing)
+		if err != nil {
+			return 0, err
+		}
+
+		// Require existing replica placement before planned migration.
+		for _, addr := range oldReplicas {
+			if copies[addr] == nil {
+				return 0, status.Errorf(codes.FailedPrecondition, "missing replica %s on %s", key, addr)
+			}
+		}
+
+		sourceAddr := oldReplicas[0]
+		entry := copies[sourceAddr]
+
+		destinations := replicaDifference(newReplicas, oldReplicas)
+
+		if grouped[sourceAddr] == nil {
+			grouped[sourceAddr] = make(map[string][]*proto.FileEntry)
+		}
+
+		for _, destAddr := range destinations {
+			grouped[sourceAddr][destAddr] = append(grouped[sourceAddr][destAddr], entry)
+		}
+
+		for _, addr := range replicaDifference(oldReplicas, newReplicas) {
+			obsolete[addr] = append(obsolete[addr], &proto.ReadRequest{
+				VideoId: entry.VideoId, Filename: entry.Filename,
+			})
+		}
+	}
+
+	total := 0
+
+	for sourceAddr, destinations := range grouped {
+		if len(destinations) == 0 {
+			continue
+		}
+
+		written, err := ns.migrateReplicaSource(ctx, sourceAddr, destinations)
+		total += written
+
+		if err != nil {
+			return total, err
+		}
+	}
+
+	return total, nil
+}
+
+func (ns *NetworkVideoContentService) migrateReplicaSource(ctx context.Context, sourceAddr string, destinations map[string][]*proto.FileEntry) (int, error) {
+	srcClient, closeSource, err := ns.dialNode(ctx, sourceAddr)
+	if err != nil {
+		return 0, err
+	}
+	defer closeSource()
+
+	total := 0
+
+	for destAddr, entries := range destinations {
+		written, err := ns.migrateToDestination(ctx, srcClient, destAddr, entries)
+		total += written
+
+		if err != nil {
+			return total, err
+		}
+	}
+
+	return total, nil
 }
 
 func migrateFilesBatch(ctx context.Context, source storageRPCClient, destination storageRPCClient, entries []*proto.FileEntry) (int, time.Duration, time.Duration, error) {
@@ -767,72 +887,6 @@ func (ns *NetworkVideoContentService) migrateToDestination(ctx context.Context, 
 	}
 
 	return written, nil
-}
-
-func (ns *NetworkVideoContentService) migrateSource(ctx context.Context, sourceAddr string, currentRing, proposedRing []virtualNode, obsolete map[string][]*proto.ReadRequest) (int, error) {
-	srcClient, closeSource, err := ns.dialNode(ctx, sourceAddr)
-	if err != nil {
-		return 0, err
-	}
-	defer closeSource()
-
-	rpcCtx, cancel := context.WithTimeout(ctx, migrationRPCTimeout)
-	response, err := srcClient.ListFiles(rpcCtx, &proto.BatchReadRequest{})
-	cancel()
-	if err != nil {
-		return 0, err
-	}
-
-	if response == nil {
-		return 0, errors.New("source returned an empty response")
-	}
-
-	grouped := make(map[string][]*proto.FileEntry)
-
-	for _, entry := range response.Entries {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		if entry == nil {
-			return 0, errors.New("missing file entry")
-		}
-		key := entry.VideoId + "/" + entry.Filename
-
-		oldAddr := findVirtualStorageAddr(key, currentRing)
-		newAddr := findVirtualStorageAddr(key, proposedRing)
-
-		if oldAddr != sourceAddr {
-			continue
-		}
-
-		if newAddr == "" {
-			return 0, errors.New("no migration destination")
-		}
-
-		if oldAddr != newAddr {
-			grouped[newAddr] = append(grouped[newAddr], entry)
-		}
-	}
-
-	total := 0
-
-	for destAddr, entries := range grouped {
-		written, err := ns.migrateToDestination(ctx, srcClient, destAddr, entries)
-		total += written
-
-		if err != nil {
-			return total, err
-		}
-
-		for _, entry := range entries {
-			obsolete[sourceAddr] = append(obsolete[sourceAddr], &proto.ReadRequest{
-				VideoId:  entry.VideoId,
-				Filename: entry.Filename,
-			})
-		}
-	}
-
-	return total, nil
 }
 
 func (ns *NetworkVideoContentService) dialNode(ctx context.Context, address string) (storageRPCClient, func() error, error) {

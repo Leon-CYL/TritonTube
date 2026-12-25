@@ -20,6 +20,7 @@ type EtcdVideoMetadataService struct {
 	etcdClient *clientv3.Client
 }
 
+var errUploadReservationChanged = errors.New("upload reservation changed")
 var ErrVideoExists = errors.New("video ID already exists")
 
 var _ VideoMetadataService = (*EtcdVideoMetadataService)(nil)
@@ -142,7 +143,7 @@ func (es *EtcdVideoMetadataService) CompleteUpload(ctx context.Context, videoID 
 	}
 
 	if !response.Succeeded {
-		return errors.New("upload reservation changed")
+		return errUploadReservationChanged
 	}
 
 	return nil
@@ -180,7 +181,7 @@ func (es *EtcdVideoMetadataService) FailUpload(ctx context.Context, videoID stri
 	}
 
 	if !response.Succeeded {
-		return errors.New("upload reservation changed")
+		return errUploadReservationChanged
 	}
 
 	return nil

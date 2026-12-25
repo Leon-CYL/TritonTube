@@ -140,3 +140,60 @@ echo dash > "$manifest"
 		t.Fatal("leaked FFmpeg slots")
 	}
 }
+
+type failedUploadMetadata struct {
+	slotMetadata
+	err error
+}
+
+func (m failedUploadMetadata) FailUpload(context.Context, string, int64) error { return m.err }
+
+func TestZeroCountReplicaWriteFailureCleansAllNodes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(dir, "ffmpeg"), []byte("#!/bin/sh\nfor manifest do :; done\necho dash > \"$manifest\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		cleanup bool
+	}{
+		{"recorded", nil, true},
+		{"metadata unavailable", context.DeadlineExceeded, true},
+		{"reservation replaced", errUploadReservationChanged, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, clients := replicaFixture(t, expandedNodes, nil)
+			replicas, err := service.FindReplicas("clip/manifest.mpd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			clients[replicas[0]].writeErr = os.ErrPermission
+			w := httptest.NewRecorder()
+			NewServer(failedUploadMetadata{err: tc.err}, service).handleUpload(w, uploadRequest(t, t.Context(), "clip", nil))
+			if w.Code != http.StatusInternalServerError {
+				t.Fatalf("status %d", w.Code)
+			}
+			for _, addr := range replicas {
+				if len(clients[addr].writeRequests) != 1 {
+					t.Fatalf("missing write to %s", addr)
+				}
+			}
+			for addr, c := range clients {
+				if !tc.cleanup {
+					if len(c.deletedVideos) != 0 {
+						t.Fatalf("deleted replacement on %s", addr)
+					}
+					continue
+				}
+				if len(c.deletedVideos) != 1 || c.deletedVideos[0] != "clip" {
+					t.Fatalf("cleanup on %s: %v", addr, c.deletedVideos)
+				}
+			}
+		})
+	}
+}
