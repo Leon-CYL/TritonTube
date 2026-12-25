@@ -40,14 +40,28 @@ flowchart LR
 
 ## Asynchronous uploads
 
-`POST /upload` returns HTTP 202 once the MP4 is staged and queued. Clients can
-disconnect after acceptance. A duplicate ID returns 409. Four slots are shared
-by staging and queued uploads. When full, the server returns 503 with a
-five-second retry delay.
+Submit the MP4 as the multipart field `file` to `POST /upload`. Once the
+file is staged and queued, API clients receive HTTP 202. Browsers accepting
+HTML receive a 303 redirect. Both responses include the job page in
+`Location`, for example `/jobs/lecture1`. Clients can disconnect after acceptance.
 
-Two workers process jobs independently of HTTP requests. A video becomes
-`READY` only after transcoding and all replica writes succeed. The queue is
-in memory. An abrupt process exit can leave unfinished uploads in `UPLOADING`.
+The page refreshes every two seconds while the job is `UPLOADING`. Progress
+is state-based. The queue and FFmpeg share that state, so there is no
+completion percentage. Poll `GET /jobs/lecture1?format=json` for the same
+status. A successful response after all three replica writes looks like this.
+
+```json
+{"video_id":"lecture1","status":"READY","video_url":"/videos/lecture1"}
+```
+
+Only `READY` jobs include a playback URL. Both `READY` and `FAILED` stop the
+page refresh. Unknown jobs return 404. Duplicate uploads return 409.
+Two local workers process jobs. Four slots are shared by staging and queued
+uploads. A full queue returns 503 with `Retry-After: 5`.
+
+The in-memory queue is lost after an unexpected process crash. Stale
+`UPLOADING` reservations may require manual recovery. There are no automatic
+job retries or distributed transcoding workers.
 
 ## Migration safety and limitations
 

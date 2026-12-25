@@ -4,7 +4,7 @@
 
 Build a fault-tolerant distributed video storage and streaming system with virtual-node consistent hashing, safe rebalancing, data integrity verification, simple replication, asynchronous transcoding, observability, and AWS deployment.
 
-**Remaining scope:** 17 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
+**Remaining scope:** 14 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
 
 ## Stage 0 — Baseline
 
@@ -106,9 +106,9 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 
 | ID | Task | Status |
 |---|---|---|
-| 9.1 | Implement a bounded Go channel as a job queue | ⬜ |
-| 9.2 | Process transcoding jobs using background worker goroutines | ⬜ |
-| 9.3 | Store job status and display progress on the frontend | ⬜ |
+| 9.1 | Implement a bounded Go channel as a job queue | ✅ |
+| 9.2 | Process transcoding jobs using background worker goroutines | ✅ |
+| 9.3 | Store job status and display progress on the frontend | ✅ |
 
 **Scope:** Use an in-process bounded queue and worker goroutines in the web service. Stage input files until the worker completes, reject requests when the queue is full, clean up failed jobs, and integrate worker shutdown. The queue is not crash-durable; no Redis Streams, distributed workers, or automatic retries.
 
@@ -165,7 +165,7 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 | 6 | Remaining Correctness and Resource Management Fixes | ✅ |
 | 7 | CRC32C Data Integrity Verification | ✅ |
 | 8 | Simple Data Replication and Fault Tolerance | ✅ |
-| 9 | Asynchronous Video Transcoding | ⬜ |
+| 9 | Asynchronous Video Transcoding | ✅ |
 | 10 | Prometheus and Grafana | ⬜ |
 | 11 | Performance Evaluation | ⬜ |
 | 12 | AWS Deployment | ⬜ |

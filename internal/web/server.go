@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -70,6 +71,7 @@ func NewServer(
 		jobQueue:        newTranscodeQueue(transcodeQueueCapacity),
 	}
 	mux.HandleFunc("/upload", s.handleUpload)
+	mux.HandleFunc("/jobs/", s.handleJobStatus)
 	mux.HandleFunc("/videos/", s.handleVideo)
 	mux.HandleFunc("/content/", s.handleVideoContent)
 	mux.HandleFunc("/", s.handleIndex)
@@ -335,9 +337,18 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	submitted = true
 
+	statusURL := "/jobs/" + url.PathEscape(videoId)
+
+	w.Header().Set("Location", statusURL)
+	w.Header().Set("Cache-Control", "no-store")
+
+	if strings.Contains(r.Header.Get("Accept"), "text/html") {
+		http.Redirect(w, r, statusURL, http.StatusSeeOther)
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusAccepted)
-
 	fmt.Fprintf(w, "Video %s accepted for transcoding\n", videoId)
 }
 
@@ -430,6 +441,67 @@ dispatch:
 	return writtenCount, expectedCount, firstErr
 }
 
+type JobStatusData struct {
+	VideoID  string      `json:"video_id"`
+	Status   VideoStatus `json:"status"`
+	VideoURL string      `json:"video_url,omitempty"`
+}
+
+var jobStatusTemplate = template.Must(template.New("job-status").Parse(jobStatusHTML))
+
+func (s *server) handleJobStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+
+	videoID := strings.TrimPrefix(r.URL.Path, "/jobs/")
+
+	if videoID == "" || videoID == "." || videoID == ".." || strings.ContainsAny(videoID, `/\`) {
+		http.Error(w, "Invalid video ID", http.StatusBadRequest)
+		return
+	}
+
+	metadata, err := s.metadataService.Read(r.Context(), videoID)
+	if err != nil {
+		writeServiceError(w, r, "Read job status", err)
+		return
+	}
+
+	if metadata == nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	data := JobStatusData{
+		VideoID: videoID,
+		Status:  metadata.Status,
+	}
+
+	if isVideoReady(metadata) {
+		data.Status = VideoReady
+		data.VideoURL = "/videos/" + url.PathEscape(videoID)
+	}
+
+	if r.URL.Query().Get("format") == "json" {
+		w.Header().Set("Content-Type", "application/json")
+
+		if err := json.NewEncoder(w).Encode(data); err != nil {
+			log.Printf("Failed to encode job status: %v", err)
+		}
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+
+	if err := jobStatusTemplate.Execute(w, data); err != nil {
+		log.Printf("Failed to render job status: %v", err)
+	}
+}
+
 func isVideoReady(metadata *VideoMetadata) bool {
 	return metadata != nil && (metadata.Status == VideoReady || metadata.Status == "")
 }
@@ -451,11 +523,13 @@ func (s *server) handleVideo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := struct {
-		Id         string
-		UploadedAt string
+		Id          string
+		ManifestURL string
+		UploadedAt  string
 	}{
-		Id:         metadata.Id,
-		UploadedAt: metadata.UploadedAt.Format("2006-01-02 15:04:05"),
+		Id:          metadata.Id,
+		ManifestURL: "/content/" + url.PathEscape(videoId) + "/manifest.mpd",
+		UploadedAt:  metadata.UploadedAt.Format("2006-01-02 15:04:05"),
 	}
 
 	tmpl, err := template.New("video").Parse(videoHTML)
