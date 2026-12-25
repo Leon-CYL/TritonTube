@@ -6,6 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"tritontube/internal/proto"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestWriteChecksummedFile(t *testing.T) {
@@ -35,3 +39,52 @@ func TestWriteChecksummedFile(t *testing.T) {
 		t.Fatal("original payload changed")
 	}
 }
+
+func TestChecksumRoundTrip(t *testing.T) {
+	original := []byte("TritonTube video segment")
+	encoded := encodeStoredFile(original)
+	decoded, err := decodeStoredFile(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(original, decoded) {
+		t.Fatal("payload changed after checksum encoding and decoding")
+	}
+}
+
+func TestCorruptStoredFile(t *testing.T) {
+	server := newServer(t)
+	ctx := t.Context()
+	good := &proto.ReadRequest{VideoId: "video", Filename: "a"}
+	bad := &proto.ReadRequest{VideoId: "video", Filename: "b"}
+	for _, req := range []*proto.ReadRequest{good, bad} {
+		if _, err := server.WriteFile(ctx, &proto.WriteRequest{VideoId: req.VideoId, Filename: req.Filename, Data: []byte("segment")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(server.basePath, bad.VideoId, bad.Filename)
+	encoded := encodeStoredFile([]byte("segment"))
+	encoded[checksumSize] ^= 1
+	if err := os.WriteFile(path, encoded, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.ListFiles(ctx, &proto.BatchReadRequest{}); err != nil {
+		t.Fatalf("listing should only check size: %v", err)
+	}
+	if _, err := server.ReadFile(ctx, bad); status.Code(err) != codes.DataLoss {
+		t.Fatalf("ReadFile: got %v, want DataLoss", err)
+	}
+	for _, req := range []*proto.BatchReadRequest{{Requests: []*proto.ReadRequest{good, bad}}, {}} {
+		resp, err := server.ReadFiles(ctx, req)
+		if status.Code(err) != codes.DataLoss || len(resp.GetEntries()) != 0 {
+			t.Fatalf("ReadFiles: got %v, %v, want no entries and DataLoss", resp, err)
+		}
+	}
+	if err := os.Truncate(path, checksumSize-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.ListFiles(ctx, &proto.BatchReadRequest{}); status.Code(err) != codes.DataLoss {
+		t.Fatalf("ListFiles: got %v, want DataLoss", err)
+	}
+}
+

@@ -87,7 +87,7 @@ func storageError(err error) error {
 }
 
 func readStoredFile(path string) ([]byte, error) {
-	data, err := os.ReadFile(path)
+	data, err := readChecksummedFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, status.Error(codes.NotFound, "file not found")
 	}
@@ -118,7 +118,7 @@ func (ss *StorageServer) WriteFile(ctx context.Context, req *proto.WriteRequest)
 // WriteFiles writes a batch of files to the server's storage directory.
 func (ss *StorageServer) WriteFiles(ctx context.Context, req *proto.BatchWriteRequest) (*proto.BatchWriteResponse, error) {
 	var count uint32
-	
+
 	if err := ctx.Err(); err != nil {
 		return &proto.BatchWriteResponse{}, storageError(err)
 	}
@@ -186,7 +186,7 @@ func (ss *StorageServer) ReadFiles(ctx context.Context, req *proto.BatchReadRequ
 
 			data, err := readStoredFile(filePath)
 			if err != nil {
-				return &proto.BatchReadResponse{Entries: entries}, err
+				return &proto.BatchReadResponse{}, err
 			}
 
 			entries = append(entries, &proto.FileEntry{
@@ -226,9 +226,9 @@ func (ss *StorageServer) ReadFiles(ctx context.Context, req *proto.BatchReadRequ
 			return nil
 		}
 
-		data, err := os.ReadFile(path)
+		data, err := readStoredFile(path)
 		if err != nil {
-			return fmt.Errorf("read %q: %w", path, err)
+			return err
 		}
 
 		entries = append(entries, &proto.FileEntry{
@@ -240,7 +240,7 @@ func (ss *StorageServer) ReadFiles(ctx context.Context, req *proto.BatchReadRequ
 	})
 
 	if err != nil {
-		return &proto.BatchReadResponse{Entries: entries}, storageError(err)
+		return &proto.BatchReadResponse{}, storageError(err)
 	}
 
 	log.Printf("Storage: Found %d files\n", len(entries))
@@ -283,10 +283,13 @@ func (ss *StorageServer) ListFiles(ctx context.Context, req *proto.BatchReadRequ
 		if err != nil {
 			return err
 		}
+		if info.Size() < checksumSize {
+			return status.Error(codes.DataLoss, "invalid stored file size")
+		}
 		entries = append(entries, &proto.FileEntry{
 			VideoId:   parts[0],
 			Filename:  parts[1],
-			SizeBytes: uint64(info.Size()),
+			SizeBytes: uint64(info.Size() - checksumSize),
 		})
 		return nil
 	})
