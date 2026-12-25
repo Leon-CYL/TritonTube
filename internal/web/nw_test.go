@@ -394,10 +394,11 @@ func configureMigrationFakes(
 	}
 }
 
-func TestWriteBatchGroupsFilesByOwnerAndBoundsRPCSize(t *testing.T) {
-	service := NewNetworkVideoContentService(testStorageNodes)
-	clients := make(map[string]*fakeStorageRPCClient, len(testStorageNodes))
-	for _, address := range testStorageNodes {
+func TestWriteBatchGroupsFilesByReplicaAndBoundsRPCSize(t *testing.T) {
+	nodes := append([]string{"node-d:9004"}, testStorageNodes...)
+	service := NewNetworkVideoContentService(nodes)
+	clients := make(map[string]*fakeStorageRPCClient, len(nodes))
+	for _, address := range nodes {
 		clients[address] = &fakeStorageRPCClient{}
 	}
 	configureMigrationFakes(t, service, clients)
@@ -418,6 +419,21 @@ func TestWriteBatchGroupsFilesByOwnerAndBoundsRPCSize(t *testing.T) {
 	if written != len(files) {
 		t.Fatalf("WriteBatch count = %d, want %d", written, len(files))
 	}
+	type placement struct{ key, address string }
+	pending := make(map[placement]bool)
+	for _, file := range files {
+		key := file.VideoID + "/" + file.Filename
+		replicas, err := service.FindReplicas(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, address := range replicas {
+			pending[placement{key, address}] = true
+		}
+	}
+	if len(pending) != 3*len(files) {
+		t.Fatal("expected three distinct replicas per file")
+	}
 	for address, client := range clients {
 		for _, request := range client.writeRequests {
 			if len(request.Entries) > storageBatchSize {
@@ -425,11 +441,16 @@ func TestWriteBatchGroupsFilesByOwnerAndBoundsRPCSize(t *testing.T) {
 			}
 			for _, entry := range request.Entries {
 				key := entry.VideoId + "/" + entry.Filename
-				if owner := service.FindStorageAddr(key); owner != address {
-					t.Fatalf("file %s sent to %s, owner is %s", key, address, owner)
+				target := placement{key, address}
+				if !pending[target] {
+					t.Fatalf("unexpected or duplicate write of %s to %s", key, address)
 				}
+				delete(pending, target)
 			}
 		}
+	}
+	if len(pending) != 0 {
+		t.Fatalf("missing replica writes: %v", pending)
 	}
 }
 
@@ -1064,7 +1085,7 @@ func TestObsoleteFilesRequireAcknowledgment(t *testing.T) {
 }
 
 func TestMembershipWaitsForActiveUpload(t *testing.T) {
-	s := NewNetworkVideoContentService([]string{"source"})
+	s := NewNetworkVideoContentService([]string{"source", "second", "third"})
 	source := &fakeStorageRPCClient{readResponse: &proto.BatchReadResponse{}}
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -1081,7 +1102,7 @@ func TestMembershipWaitsForActiveUpload(t *testing.T) {
 			}
 			return source, func() error { return nil }, nil
 		}
-		return &fakeStorageRPCClient{}, func() error { return nil }, nil
+		return &fakeStorageRPCClient{readResponse: &proto.BatchReadResponse{}}, func() error { return nil }, nil
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()

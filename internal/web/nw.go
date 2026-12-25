@@ -222,9 +222,32 @@ func migrationEntrySize(entry *proto.FileEntry) (int, error) {
 	return protowire.SizeTag(1) + protowire.SizeBytes(size), nil
 }
 
+func (ns *NetworkVideoContentService) writeStorageBatch(ctx context.Context, addr string, entries []*proto.FileEntry) error {
+	rpcCtx, cancel := context.WithTimeout(ctx, storageWriteTimeout)
+	defer cancel()
+
+	client, closeClient, err := ns.dialNode(rpcCtx, addr)
+	if err != nil {
+		return err
+	}
+	defer closeClient()
+
+	response, err := client.WriteFiles(rpcCtx, &proto.BatchWriteRequest{Entries: entries})
+	if err != nil {
+		return err
+	}
+
+	if int(response.Cnt) != len(entries) {
+		return status.Errorf(codes.Internal, "node %s wrote %d of %d files", addr, response.Cnt, len(entries))
+	}
+
+	return nil
+}
+
 func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []ContentFile) (int, error) {
 	ns.membershipMu.RLock()
 	defer ns.membershipMu.RUnlock()
+
 	if ns.membershipUncertain {
 		return 0, status.Error(codes.Unavailable, "cluster membership uncertain")
 	}
@@ -234,53 +257,73 @@ func (ns *NetworkVideoContentService) WriteBatch(ctx context.Context, files []Co
 	}
 
 	grouped := make(map[string][]*proto.FileEntry)
+
 	for _, file := range files {
 		key := file.VideoID + "/" + file.Filename
-		storageAddr := ns.FindStorageAddr(key)
-
-		if storageAddr == "" {
-			return 0, status.Error(codes.Unavailable, "no storage node available")
+		replicas, err := ns.FindReplicas(key)
+		if err != nil {
+			return 0, err
 		}
 
-		grouped[storageAddr] = append(grouped[storageAddr], &proto.FileEntry{
+		entry := &proto.FileEntry{
 			VideoId: file.VideoID, Filename: file.Filename, Data: file.Data,
-		})
+		}
+
+		for _, addr := range replicas {
+			grouped[addr] = append(grouped[addr], entry)
+		}
 	}
 
-	written := 0
-	for storageAddr, entries := range grouped {
+	// Validate and prepare all batches before starting writes.
+	prepared := make(map[string][][]*proto.FileEntry, len(grouped))
+
+	for addr, entries := range grouped {
 		batches, err := splitStorageBatches(entries)
 		if err != nil {
-			return written, err
+			return 0, err
 		}
 
-		client, closeClient, err := ns.dialNode(ctx, storageAddr)
+		prepared[addr] = batches
+	}
+
+	// Start one worker per physical storage node.
+	var wg sync.WaitGroup
+	results := make(chan error, len(prepared))
+
+	for addr, batches := range prepared {
+		wg.Add(1)
+
+		go func(addr string, batches [][]*proto.FileEntry) {
+			defer wg.Done()
+
+			for _, batch := range batches {
+				if err := ns.writeStorageBatch(ctx, addr, batch); err != nil {
+					results <- fmt.Errorf("write to %s: %w", addr, err)
+					return
+				}
+			}
+
+			results <- nil
+		}(addr, batches)
+	}
+
+	// Wait for every destination to finish.
+	wg.Wait()
+	close(results)
+
+	var writeErr error
+
+	for err := range results {
 		if err != nil {
-			return written, fmt.Errorf("connect to storage node %s: %w", storageAddr, err)
-		}
-
-		for _, batch := range batches {
-			rpcCtx, cancelRPC := context.WithTimeout(ctx, storageWriteTimeout)
-			response, writeErr := client.WriteFiles(rpcCtx, &proto.BatchWriteRequest{Entries: batch})
-			cancelRPC()
-
-			if writeErr != nil {
-				closeClient()
-				return written, fmt.Errorf("batch write to %s: %w", storageAddr, writeErr)
-			}
-
-			if response == nil || response.Cnt != uint32(len(batch)) {
-				closeClient()
-				return written, fmt.Errorf("batch write to %s wrote %d of %d files", storageAddr, response.GetCnt(), len(batch))
-			}
-			written += int(response.Cnt)
-		}
-
-		if err := closeClient(); err != nil {
-			return written, err
+			writeErr = errors.Join(writeErr, err)
 		}
 	}
-	return written, nil
+
+	if writeErr != nil {
+		return 0, writeErr
+	}
+
+	return len(files), nil
 }
 
 func (ns *NetworkVideoContentService) DeleteVideo(ctx context.Context, videoID string) error {

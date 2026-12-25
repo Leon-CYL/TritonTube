@@ -31,7 +31,8 @@ func stalledEndpoint(t *testing.T) string {
 
 func TestStorageReadinessDeadline(t *testing.T) {
 	t.Parallel()
-	s := NewNetworkVideoContentService([]string{stalledEndpoint(t)})
+	s := NewNetworkVideoContentService([]string{stalledEndpoint(t), stalledEndpoint(t), stalledEndpoint(t)})
+	defer s.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), storageDialTimeout+3*time.Second)
 	defer cancel()
 	err := s.Write(ctx, "video", "segment", nil)
