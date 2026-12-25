@@ -4,7 +4,7 @@
 
 Build a fault-tolerant distributed video storage and streaming system with virtual-node consistent hashing, safe rebalancing, data integrity verification, simple replication, asynchronous transcoding, observability, and AWS deployment.
 
-**Remaining scope:** 25 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
+**Remaining scope:** 22 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
 
 ## Stage 0 — Baseline
 
@@ -84,9 +84,9 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 
 | ID | Task | Status |
 |---|---|---|
-| 7.1 | Implement CRC32C and atomically store checksums together with segment data | ⬜ |
-| 7.2 | Verify checksums during reads and migration; return gRPC DataLoss on corruption | ⬜ |
-| 7.3 | Verify corruption detection through fault injection | ⬜ |
+| 7.1 | Implement CRC32C and atomically store checksums together with segment data | ✅ |
+| 7.2 | Verify checksums during reads and migration; return gRPC DataLoss on corruption | ✅ |
+| 7.3 | Verify corruption detection through fault injection | ✅ |
 
 **Scope:** Store a four-byte CRC32C checksum and payload in the same atomic file. Verify stored bytes before returning or migrating them. Convert or re-upload legacy files. This provides storage-level rather than independent end-to-end integrity verification.
 
@@ -163,7 +163,7 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 | 4 | Persist Cluster Membership in etcd | ✅ |
 | 5 | Reuse gRPC Connections | ✅ |
 | 6 | Remaining Correctness and Resource Management Fixes | ✅ |
-| 7 | CRC32C Data Integrity Verification | ⬜ |
+| 7 | CRC32C Data Integrity Verification | ✅ |
 | 8 | Simple Data Replication and Fault Tolerance | ⬜ |
 | 9 | Asynchronous Video Transcoding | ⬜ |
 | 10 | Prometheus and Grafana | ⬜ |

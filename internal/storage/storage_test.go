@@ -425,3 +425,46 @@ func TestReadFilesSameVideoAndNestedFilename(t *testing.T) {
 		t.Fatalf("ReadFiles did not return %d expected files\n", len(expected))
 	}
 }
+
+func TestStorageReadCorruptedFile(t *testing.T) {
+	ss := NewStorageServer(t.TempDir())
+	ctx := context.Background()
+
+	videoID := "test-video"
+	filename := "segment.m4s"
+
+	_, err := ss.WriteFile(ctx, &proto.WriteRequest{
+		VideoId: videoID, Filename: filename, Data: []byte("video data"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path, err := ss.filePath(videoID, filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw[checksumSize] ^= 0x01
+
+	if err := os.WriteFile(path, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	request := &proto.ReadRequest{VideoId: videoID, Filename: filename}
+
+	_, err = ss.ReadFile(ctx, request)
+	if status.Code(err) != codes.DataLoss {
+		t.Fatalf("ReadFile: expected DataLoss, got %v", err)
+	}
+
+	_, err = ss.ReadFiles(ctx, &proto.BatchReadRequest{Requests: []*proto.ReadRequest{request}})
+	if status.Code(err) != codes.DataLoss {
+		t.Fatalf("ReadFiles: expected DataLoss, got %v", err)
+	}
+}

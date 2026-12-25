@@ -88,3 +88,44 @@ func TestCorruptStoredFile(t *testing.T) {
 	}
 }
 
+func TestChecksumCorruption(t *testing.T) {
+	original := []byte("TritonTube video segment")
+
+	tests := []struct {
+		name    string
+		corrupt func([]byte) []byte
+	}{
+		{
+			name: "payload corruption",
+			corrupt: func(data []byte) []byte {
+				data[checksumSize] ^= 0x01
+				return data
+			},
+		},
+		{
+			name: "checksum corruption",
+			corrupt: func(data []byte) []byte {
+				data[0] ^= 0x01
+				return data
+			},
+		},
+		{
+			name: "truncated header",
+			corrupt: func(data []byte) []byte {
+				return data[:checksumSize-1]
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encoded := tt.corrupt(encodeStoredFile(original))
+
+			_, err := decodeStoredFile(encoded)
+
+			if status.Code(err) != codes.DataLoss {
+				t.Fatalf("expected DataLoss, got %v", err)
+			}
+		})
+	}
+}

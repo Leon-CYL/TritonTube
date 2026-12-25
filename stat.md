@@ -299,3 +299,29 @@ Redis began empty with zero hits and misses. The OS file cache remained intact.
 the same 80/20 access pattern and one request in flight. It checked status and
 body length and used nearest-rank percentiles. This measures sequential playback
 requests rather than peak concurrent capacity.
+
+# Stage 7 — CRC32C Data Integrity
+
+2026-12-24 • Isolated Docker Compose cluster • Redis disabled
+
+A one-minute generated video with audio was uploaded to three nodes (HTTP 303).
+Adding storage4 moved 10 files to it, including `stage7/chunk-0-00002.m4s`.
+Each fault was applied independently to that segment using a backup outside storage.
+
+| Experiment | Expected Result | Actual Result |
+|---|---|---|
+| Valid segment | Successful read | HTTP 200, exact payload match |
+| Single-bit payload corruption | DataLoss | Flipping bit 0 of byte 4 produced gRPC DataLoss and HTTP 500 |
+| Checksum header corruption | DataLoss | Flipping bit 0 of byte 0 produced gRPC DataLoss and HTTP 500 |
+| Truncated file header | DataLoss | Three-byte file produced gRPC DataLoss and HTTP 500 |
+| Corrupted batch read | DataLoss | Requested and full-directory reads returned DataLoss with no partial entries |
+| Migration with corrupted segment | Migration rejected | RemoveNode returned DataLoss. All 10 source files remained byte-for-byte intact |
+| Membership after failed migration | Unchanged | ListNodes still reported four nodes. The etcd value and modification revision were unchanged |
+| Restored segment | Successful read | HTTP 200, exact payload match |
+| Migration after restoration | Successful | All 10 files migrated. Storage4 was empty and both etcd and ListNodes reported three nodes |
+
+During the failed removal, a healthy segment on storage4 returned HTTP 200 with
+the expected bytes. After recovery, FFmpeg decoded the entire HTTP DASH stream.
+Separate SHA-256 hashes for decoded video and audio matched the three-node
+baseline. Storage tests covered both batch read paths. The full Go suite,
+race detector and vet passed.
