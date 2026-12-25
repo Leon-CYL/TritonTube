@@ -4,7 +4,7 @@
 
 Build a fault-tolerant distributed video storage and streaming system with virtual-node consistent hashing, safe rebalancing, data integrity verification, simple replication, asynchronous transcoding, observability, and AWS deployment.
 
-**Remaining scope:** 22 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
+**Remaining scope:** 17 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
 
 ## Stage 0 — Baseline
 
@@ -94,11 +94,11 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 
 | ID | Task | Status |
 |---|---|---|
-| 8.1 | Implement FindReplicas() with three distinct physical storage nodes | ⬜ |
-| 8.2 | Implement parallel replica writes and require all acknowledgments before publishing video metadata | ⬜ |
-| 8.3 | Implement primary-first reads and replica failover on RPC failures or checksum errors | ⬜ |
-| 8.4 | Make AddNode(), RemoveNode(), and failed-upload cleanup replication-aware | ⬜ |
-| 8.5 | Verify video playback during node failure and replica corruption | ⬜ |
+| 8.1 | Implement FindReplicas() with three distinct physical storage nodes | ✅ |
+| 8.2 | Implement parallel replica writes and require all acknowledgments before publishing video metadata | ✅ |
+| 8.3 | Implement primary-first reads and replica failover on RPC failures or checksum errors | ✅ |
+| 8.4 | Make AddNode(), RemoveNode(), and failed-upload cleanup replication-aware | ✅ |
+| 8.5 | Verify video playback during node failure and replica corruption | ✅ |
 
 **Scope:** Fixed RF=3; select distinct physical nodes, not merely distinct virtual nodes. Successful uploads require all replica acknowledgments. Reads fall back to healthy replicas. Planned membership changes copy and verify new replica placements before publishing membership and deleting obsolete copies. Reject removal if fewer than three nodes would remain. Clean up failed writes across all attempted replica destinations. No automatic read repair or background re-replication; permanent loss requires manual intervention. No separate Raft cluster for video data.
 
@@ -164,7 +164,7 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 | 5 | Reuse gRPC Connections | ✅ |
 | 6 | Remaining Correctness and Resource Management Fixes | ✅ |
 | 7 | CRC32C Data Integrity Verification | ✅ |
-| 8 | Simple Data Replication and Fault Tolerance | ⬜ |
+| 8 | Simple Data Replication and Fault Tolerance | ✅ |
 | 9 | Asynchronous Video Transcoding | ⬜ |
 | 10 | Prometheus and Grafana | ⬜ |
 | 11 | Performance Evaluation | ⬜ |

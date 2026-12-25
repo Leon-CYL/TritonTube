@@ -325,3 +325,68 @@ the expected bytes. After recovery, FFmpeg decoded the entire HTTP DASH stream.
 Separate SHA-256 hashes for decoded video and audio matched the three-node
 baseline. Storage tests covered both batch read paths. The full Go suite,
 race detector and vet passed.
+
+# Stage 8 — Replication and Fault Tolerance
+
+### Configuration
+
+2026-12-24 • Local Docker Compose • Three etcd members • Redis disabled
+
+The test used a fresh 20-second video with audio, three physical storage nodes
+and 32 virtual nodes per member. Each write requires three synchronous
+acknowledgments from parallel replica writers. Reads try the primary first,
+then the remaining replicas in order. Storage verifies CRC32C on reads.
+
+### Correctness verification
+
+| ID | Experiment | Expected | Result |
+|---|---|---|---|
+| T1 | Upload to three nodes | Three copies per file | HTTP 303. All 14 DASH files had three byte-identical copies with valid four-byte CRC32C headers. |
+| T2 | Stop storage2, the selected segment’s primary | Playback succeeds | HTTP 200 from storage1 after failover. Both decoded hashes matched. |
+| T3 | Also stop storage1 | Playback succeeds | Storage3 served the segment. Both decoded hashes matched. |
+| T4 | Corrupt storage2’s copy | Fail over | One DataLoss response, then HTTP 200 from storage1. |
+| T5 | Also corrupt storage1’s copy | Use the last healthy replica | Two DataLoss responses, then HTTP 200 from storage3. |
+| T6 | Corrupt all three copies | Reject the read | All three storage RPCs and the network content service reported DataLoss. HTTP 500. |
+| T7 | Upload with storage3 offline | Reject publication | HTTP 503. The video was hidden and etcd recorded FAILED. Storage1 and storage2 created and removed their upload directories. The web log recorded the storage3 cleanup timeout. |
+| T8 | Add storage4 | Preserve three replicas per file | 13 copies moved. File counts were 10, 10, 9 and 13. All 42 copies matched the computed assignments. |
+| T9 | Remove storage4 | Restore three-node placement | 13 copies moved back. Counts returned to 14, 14, 14 and 0. |
+| T10 | Attempt to remove storage3 | Reject removal below three nodes | FailedPrecondition. ListNodes, etcd membership and physical placement were unchanged. |
+
+For T4–T6, the test flipped one bit at byte offset 4 in the selected copies
+of `stage8/chunk-0-00001.m4s` and restored them from an external backup after
+each case. The web logs identified each CRC32C failure and successful fallback.
+Placement checks independently reconstructed the hash ring and compared stored
+file hashes with the original inventory after each membership change.
+
+### Decoded content verification
+
+FFmpeg decoded the HTTP DASH presentation. Each match below means the decoded
+stream had the same SHA-256 digest as the healthy baseline.
+
+- Video SHA-256 `18269fe66e9231f8e3fefa2a9f9b3c30f16ce2e44df3733176a374f9e6bde74e`
+- Audio SHA-256 `3c13394131751776a3deaa47f0e03dfbd152012c8b005b36fb0fc96e42ec3c92`
+
+| State | Video | Audio |
+|---|---|---|
+| All nodes healthy | Baseline | Baseline |
+| One node offline | Match | Match |
+| Two nodes offline | Match | Match |
+| One replica corrupted | Match | Match |
+| Two replicas corrupted | Match | Match |
+| Existing video during failed upload recovery | Match | Match |
+| After adding storage4 | Match | Match |
+| After removing storage4 | Match | Match |
+
+### Reconnection and limitations
+
+During the first run, Docker exchanged the IP addresses of storage1 and
+storage2 after both restarted. The web service could contact the wrong
+physical replica. Storage clients now pass the hostname to the TCP dialer
+on each reconnect. The full rerun repeated the IP swap without restarting
+the web service. The fault logs identified the correct replicas in order.
+
+There is no automatic read repair or background re-replication. Losing all
+healthy copies makes a file unavailable. Planned migrations require reachable
+members. Uploads need all three acknowledgments, and cleanup is best effort.
+
+Performance evaluation is deferred to Stage 11.

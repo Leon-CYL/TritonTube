@@ -24,8 +24,10 @@ func (ns *NetworkVideoContentService) getConnection(addr string) (*grpc.ClientCo
 		return conn, nil
 	}
 
+	// Resolve the physical node hostname at each TCP dial. Docker may
+	// reassign the previous IP to another replica while a node is offline.
 	conn, err := grpc.NewClient(
-		addr,
+		"passthrough:///"+addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(proto.MaxMessageSize),
