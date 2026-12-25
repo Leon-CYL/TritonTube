@@ -114,6 +114,24 @@ func (ns *NetworkVideoContentService) FindReplicas(key string) ([]string, error)
 	return replicas, nil
 }
 
+func (ns *NetworkVideoContentService) readReplica(ctx context.Context, addr, videoID, filename string) ([]byte, error) {
+	rpcCtx, cancel := context.WithTimeout(ctx, storageReadTimeout)
+	defer cancel()
+
+	client, closeClient, err := ns.dialNode(rpcCtx, addr)
+	if err != nil {
+		return nil, err
+	}
+	defer closeClient()
+
+	response, err := client.ReadFile(rpcCtx, &proto.ReadRequest{VideoId: videoID, Filename: filename})
+	if err != nil {
+		return nil, err
+	}
+
+	return response.Data, nil
+}
+
 func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, filename string) ([]byte, error) {
 	ns.membershipMu.RLock()
 	defer ns.membershipMu.RUnlock()
@@ -126,43 +144,74 @@ func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, 
 		return nil, err
 	}
 
-	filepath := videoId + "/" + filename
+	key := videoId + "/" + filename
 
 	start := time.Now()
-	storageAddr := ns.FindStorageAddr(filepath)
-
-	if storageAddr == "" {
-		return nil, status.Error(codes.Unavailable, "no storage node available")
+	replicas, err := ns.FindReplicas(key)
+	if err != nil {
+		return nil, err
 	}
 
-	hashLookupTime := time.Since(start)
-
 	if contentReadLoggingEnabled() {
-		log.Printf("Consistent hash lookup time: %.3f ms", durationMilliseconds(hashLookupTime))
+		log.Printf("Replica lookup time: %.3f ms", durationMilliseconds(time.Since(start)))
 	}
 
 	start = time.Now()
-	rpcCtx, cancel := context.WithTimeout(ctx, storageReadTimeout)
-	defer cancel()
 
-	client, closeClient, err := ns.dialNode(rpcCtx, storageAddr)
-	if err != nil {
-		return nil, err
+	var corrupted, unavailable bool
+
+	for i, addr := range replicas {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		data, err := ns.readReplica(ctx, addr, videoId, filename)
+
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		if err == nil {
+			if contentReadLoggingEnabled() {
+				log.Printf("gRPC read file time: %.3f ms", durationMilliseconds(time.Since(start)))
+
+				if i > 0 {
+					log.Printf("Replica failover succeeded: %s", addr)
+				}
+			}
+
+			return data, nil
+		}
+
+		if contentReadLoggingEnabled() {
+			log.Printf("Replica %s read failed: %v", addr, err)
+		}
+
+		switch status.Code(err) {
+		case codes.DataLoss:
+			corrupted = true
+
+		case codes.NotFound:
+			// Try the next replica.
+
+		case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled,
+			codes.Internal, codes.Unknown, codes.ResourceExhausted:
+			unavailable = true
+
+		default:
+			return nil, err
+		}
 	}
-	defer closeClient()
 
-	response, err := client.ReadFile(rpcCtx, &proto.ReadRequest{VideoId: videoId, Filename: filename})
-	if err != nil {
-		return nil, err
+	if corrupted {
+		return nil, status.Error(codes.DataLoss, "corrupted replica detected and no healthy copy found")
 	}
 
-	grpcTime := time.Since(start)
-
-	if contentReadLoggingEnabled() {
-		log.Printf("gRPC read file time: %.3f ms", durationMilliseconds(grpcTime))
+	if unavailable {
+		return nil, status.Error(codes.Unavailable, "no healthy replica available")
 	}
 
-	return response.Data, nil
+	return nil, status.Error(codes.NotFound, "file not found on any replica")
 }
 
 func (ns *NetworkVideoContentService) Write(ctx context.Context, videoId string, filename string, data []byte) error {

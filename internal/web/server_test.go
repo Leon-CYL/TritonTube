@@ -125,26 +125,37 @@ func TestContentErrorResponses(t *testing.T) {
 }
 
 func TestContentStorageConnectionErrors(t *testing.T) {
-	stalled := stalledEndpoint(t)
-	offline, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// Replica lookup requires three distinct addresses before any dial.
+	stalled := []string{stalledEndpoint(t), stalledEndpoint(t), stalledEndpoint(t)}
+	var offline []net.Listener
+	var refused []string
+	for range 3 {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		offline = append(offline, listener)
+		refused = append(refused, listener.Addr().String())
 	}
-	addr := offline.Addr().String()
-	if err := offline.Close(); err != nil {
-		t.Fatal(err)
+	for _, listener := range offline {
+		if err := listener.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, tc := range []struct {
-		name, addr string
-		want       int
+		name      string
+		addresses []string
+		want      int
 	}{
-		{"connection refused", addr, http.StatusServiceUnavailable},
+		{"connection refused", refused, http.StatusServiceUnavailable},
 		{"handshake stalled", stalled, http.StatusGatewayTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			s := NewServer(readyMetadata{}, NewNetworkVideoContentService([]string{tc.addr}))
+			content := NewNetworkVideoContentService(tc.addresses)
+			defer content.Close()
+			s := NewServer(readyMetadata{}, content)
 			w := httptest.NewRecorder()
 			s.mux.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/content/video/chunk.m4s", nil))
 			if w.Code != tc.want {
