@@ -32,8 +32,9 @@ const (
 )
 
 type server struct {
-	Addr string
-	Port int
+	Addr     string
+	Port     int
+	jobQueue *transcodeQueue
 
 	metadataService VideoMetadataService
 	contentService  VideoContentService
@@ -67,6 +68,7 @@ func NewServer(
 		contentService:  contentService,
 		mux:             mux,
 		ffmpegSlots:     make(chan struct{}, maxConcurrentFFmpeg),
+		jobQueue:        newTranscodeQueue(transcodeQueueCapacity),
 	}
 	mux.HandleFunc("/upload", s.handleUpload)
 	mux.HandleFunc("/videos/", s.handleVideo)
