@@ -6,6 +6,7 @@ import (
 )
 
 const virtualNodesPerNode = 32
+const replicationFactor = 3
 
 type virtualNode struct {
 	hash uint64
@@ -60,4 +61,39 @@ func findVirtualStorageAddr(key string, ring []virtualNode) string {
 	}
 
 	return ring[index].addr
+}
+
+func findReplicaAddrs(key string, ring []virtualNode) ([]string, error) {
+	if len(ring) == 0 {
+		return nil, fmt.Errorf("no storage nodes available")
+	}
+
+	objectID := HashStringToUint64(key)
+	index := sort.Search(len(ring), func(i int) bool {
+		return ring[i].hash >= objectID
+	})
+
+	if index == len(ring) {
+		index = 0
+	}
+
+	replicas := make([]string, 0, replicationFactor)
+	seen := make(map[string]struct{}, replicationFactor)
+
+	for i := 0; i < len(ring) && len(replicas) < replicationFactor; i++ {
+		addr := ring[(index+i)%len(ring)].addr
+
+		if _, exists := seen[addr]; exists {
+			continue
+		}
+
+		seen[addr] = struct{}{}
+		replicas = append(replicas, addr)
+	}
+
+	if len(replicas) != replicationFactor {
+		return nil, fmt.Errorf("insufficient storage nodes: need %d, found %d", replicationFactor, len(replicas))
+	}
+
+	return replicas, nil
 }

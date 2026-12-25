@@ -102,6 +102,18 @@ func (ns *NetworkVideoContentService) FindStorageAddr(key string) string {
 	return findVirtualStorageAddr(key, ns.ring)
 }
 
+func (ns *NetworkVideoContentService) FindReplicas(key string) ([]string, error) {
+	ns.mu.RLock()
+	defer ns.mu.RUnlock()
+
+	replicas, err := findReplicaAddrs(key, ns.ring)
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+
+	return replicas, nil
+}
+
 func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, filename string) ([]byte, error) {
 	ns.membershipMu.RLock()
 	defer ns.membershipMu.RUnlock()
