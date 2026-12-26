@@ -60,6 +60,14 @@ func durationMilliseconds(duration time.Duration) float64 {
 	return float64(duration) / float64(time.Millisecond)
 }
 
+func workerSetting(name string, fallback, maximum int) int {
+	value, err := strconv.Atoi(os.Getenv(name))
+	if err != nil || value < 1 || value > maximum {
+		return fallback
+	}
+	return value
+}
+
 func NewServer(
 	metadataService VideoMetadataService,
 	contentService VideoContentService,
@@ -69,7 +77,7 @@ func NewServer(
 		metadataService: metadataService,
 		contentService:  contentService,
 		mux:             mux,
-		jobQueue:        newTranscodeQueue(transcodeQueueCapacity),
+		jobQueue:        newTranscodeQueue(workerSetting("TRANSCODE_QUEUE_CAPACITY", transcodeQueueCapacity, 1024)),
 	}
 
 	mux.Handle("/metrics", promhttp.Handler())
@@ -374,9 +382,7 @@ func (s *server) storeDASHFiles(ctx context.Context, videoID, dashDir string, en
 
 	jobs := make(chan []os.DirEntry)
 	workerCount := (expectedCount + uploadBatchSize - 1) / uploadBatchSize
-	if workerCount > uploadWorkerLimit {
-		workerCount = uploadWorkerLimit
-	}
+	workerCount = min(workerCount, workerSetting("UPLOAD_WORKERS", uploadWorkerLimit, 256))
 
 	var wg sync.WaitGroup
 	var resultMu sync.Mutex

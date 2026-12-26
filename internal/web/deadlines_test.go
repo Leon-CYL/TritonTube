@@ -7,12 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 	"tritontube/internal/proto"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -160,5 +162,66 @@ func TestQueuedMigrationCancellation(t *testing.T) {
 	}
 	if status.Code(err) != codes.Canceled || len(s.storageServers) != len(testStorageNodes) {
 		t.Fatalf("canceled removal: %v, ring %v", err, s.storageServers)
+	}
+}
+
+// A reachable primary can accept connections but fail to answer ReadFile.
+type delayedReader struct {
+	proto.UnimplementedVideoContentStorageServiceServer
+	stalled atomic.Bool
+	calls   atomic.Int32
+}
+
+func (d *delayedReader) ReadFile(ctx context.Context, _ *proto.ReadRequest) (*proto.ReadResponse, error) {
+	d.calls.Add(1)
+	if d.stalled.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return &proto.ReadResponse{Data: []byte("ok")}, nil
+}
+
+func TestRepeatedReadsAfterRPCStall(t *testing.T) {
+	t.Parallel()
+	var addresses []string
+	nodes := map[string]*delayedReader{}
+	for range replicationFactor {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := lis.Addr().String()
+		addresses = append(addresses, addr)
+		nodes[addr] = &delayedReader{}
+		server := grpc.NewServer()
+		proto.RegisterVideoContentStorageServiceServer(server, nodes[addr])
+		t.Cleanup(server.Stop)
+		go server.Serve(lis)
+	}
+	s := NewNetworkVideoContentService(addresses)
+	defer s.Close()
+	replicas, err := s.FindReplicas("clip/chunk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary := nodes[replicas[0]]
+	primary.stalled.Store(true)
+	read := func() {
+		t.Helper()
+		data, err := s.Read(t.Context(), "clip", "chunk")
+		if err != nil || string(data) != "ok" {
+			t.Fatalf("read %q, %v", data, err)
+		}
+	}
+	start := time.Now()
+	read()
+	first := time.Since(start)
+	start = time.Now()
+	for range 100 {
+		read()
+	}
+	t.Logf("first read %v, next 100 reads %v", first, time.Since(start))
+	if primary.calls.Load() != 1 {
+		t.Fatalf("stalled primary received %d calls", primary.calls.Load())
 	}
 }

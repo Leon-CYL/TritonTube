@@ -541,3 +541,38 @@ With four simultaneous clients, async reduced acknowledgment time by 99.0% but s
 - Balanced 1,073 DASH files across three nodes using 32 virtual positions per node, reducing peak-to-mean byte load from 1.36× to 1.01×.
 - Verified 15,015 successful fault-injected reads across four failure modes, including two unavailable replicas, with matching decoded audio and video hashes.
 - Reduced mean upload acknowledgment from 1.29 seconds to 13 ms for four concurrent short video uploads using two asynchronous workers.
+
+# Local deployment checks after Stage 11
+
+2026-12-25 · Stage 11 checkpoint `bb91a75` plus the read cooldown and resource settings · [Reproduction](benchmarks/deployment/README.md) · [Raw samples](benchmarks/deployment/tt11local)
+
+## Repeated RPC stalls
+
+In a loopback gRPC test, the primary accepted the request but withheld its response until cancellation. The first read took 3.006 s including fallback. The next 100 sequential reads completed in 27.73 ms **total** and the stalled primary received just one RPC across all 101 reads. These tiny in-memory responses test routing. They are not comparable to the Stage 11 full HTTP segment timings.
+
+For five seconds after an unavailable or timed-out read, the web process prefers other assigned replicas. The first stall, requests already in flight and retries after expiry can still pay the original deadline. There is no active probing, permanent exclusion or membership change.
+
+## Constrained upload
+
+A single full 1,027-second Lec01-Part1.mp4 upload returned HTTP 202 in 1.009 s and reached READY in 100.18 s with half-second polling. The web container had two CPUs, 768 MiB and no extra swap. It used one transcode worker, two encoder threads, eight upload workers, two staging/queue slots and four configured migration workers. Redis was off. No migration ran.
+
+The web cgroup peaked at **307.6 MiB**, including FFmpeg and charged page cache. CPU usage averaged 193% of one core and 936 of 1,002 CPU periods were throttled. There were no OOM events. A single clip fit the budget, with CPU close to the limit. This excludes three storage nodes, three etcd members, Redis and Docker overhead. Whole-host memory sizing and concurrent upload demand remain unverified.
+
+## Same-network Redis and concurrent playback
+
+The Linux client, web service and Redis ran on the same Docker network on the Stage 11 Mac. The web container retained the above limits. Each run recreated the web service, primed 12 video segments (212,443–828,633 bytes), then issued 1,024 closed-loop HTTP requests per concurrency level. Each client had one request outstanding. Successful responses matched the primed bytes. The trial alternated cache order, discarded one warm-up pair and retained five pairs. Each measured cache-on pass registered 4,108 hits including priming, zero misses and zero Redis errors. The table reports mean throughput ± sample SD and mean per-round nearest-rank percentiles.
+
+| Clients | Redis | Requests/s ± SD | p50 ms | p99 ms | Failures |
+|---:|---|---:|---:|---:|---:|
+| 1 | Off | 476.5 ± 30.7 | 1.95 | 5.67 | 0/5,120 |
+| 1 | On | 775.0 ± 30.1 | 1.23 | 2.88 | 0/5,120 |
+| 8 | Off | 1,288.6 ± 118.8 | 5.69 | 14.04 | 0/5,120 |
+| 8 | On | 1,835.1 ± 115.9 | 4.00 | 10.18 | 0/5,120 |
+| 32 | Off | 1,572.7 ± 108.4 | 17.49 | 49.19 | 0/5,120 |
+| 32 | On | 2,269.8 ± 101.4 | 12.50 | 34.29 | 0/5,120 |
+| 64 | Off | 1,677.8 ± 106.7 | 29.91 | 100.36 | 0/5,120 |
+| 64 | On | 2,234.5 ± 651.3 | 23.58 | 121.73 | 0/5,120 |
+
+Warm Redis raised mean throughput by 62.6% at one client and 44.3% at 32 clients. At 64 clients, the second cached round fell to 1,102 requests/s with a 382.43 ms p99. All five rounds are included. The cached mean p99 exceeded cache-off at 64 clients despite higher mean throughput.
+
+Keep Redis enabled for this topology and validate the actual deployment workload before selecting concurrency limits. The results support a benefit from same-network caching but do not isolate the earlier regression. Client placement, segment mix and resource limits also changed. The tests cannot identify an etcd, CPU or storage bottleneck or establish maximum capacity.

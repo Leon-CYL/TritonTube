@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -93,9 +94,10 @@ func (s *server) StartTranscodeWorkers() {
 	s.workerDone = make(chan struct{})
 
 	var wg sync.WaitGroup
-	wg.Add(maxConcurrentFFmpeg)
+	workers := workerSetting("TRANSCODE_WORKERS", maxConcurrentFFmpeg, 64)
+	wg.Add(workers)
 
-	for i := 0; i < maxConcurrentFFmpeg; i++ {
+	for i := 0; i < workers; i++ {
 		go func(workerID int) {
 			defer wg.Done()
 
@@ -182,7 +184,7 @@ func (s *server) processTranscodeJob(ctx context.Context, job transcodeJob) erro
 		"-i", job.videoPath,
 		"-c:v", "libx264",
 		"-preset", "veryfast",
-		"-threads", "2",
+		"-threads", strconv.Itoa(workerSetting("FFMPEG_THREADS", 2, 64)),
 		"-c:a", "aac",
 		"-bf", "1",
 		"-keyint_min", "120",

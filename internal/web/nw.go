@@ -23,6 +23,7 @@ import (
 
 const (
 	storageDialTimeout  = 3 * time.Second
+	replicaCooldown     = 5 * time.Second
 	storageReadTimeout  = 3 * time.Second
 	storageWriteTimeout = 5 * time.Second
 	migrationRPCTimeout = 10 * time.Second
@@ -40,6 +41,8 @@ type NetworkVideoContentService struct {
 	membershipUncertain bool
 	ring                []virtualNode
 	storageServers      map[string]struct{}
+	cooldownMu          sync.Mutex
+	unavailableUntil    map[string]time.Time
 	connMu              sync.Mutex
 	connections         map[string]*grpc.ClientConn
 	connectionsClosed   bool
@@ -131,6 +134,29 @@ func (ns *NetworkVideoContentService) readReplica(ctx context.Context, addr, vid
 	return response.Data, nil
 }
 
+// Prefer responsive replicas, retaining every assigned copy as a last resort.
+// Preserve ring order within each group, including when every node is cooling.
+func (ns *NetworkVideoContentService) readOrder(replicas []string, now time.Time) []string {
+	ns.cooldownMu.Lock()
+	defer ns.cooldownMu.Unlock()
+	if len(ns.unavailableUntil) == 0 {
+		return replicas
+	}
+	order := make([]string, 0, len(replicas))
+	for _, addr := range replicas {
+		if !now.Before(ns.unavailableUntil[addr]) {
+			delete(ns.unavailableUntil, addr)
+			order = append(order, addr)
+		}
+	}
+	for _, addr := range replicas {
+		if _, cooling := ns.unavailableUntil[addr]; cooling {
+			order = append(order, addr)
+		}
+	}
+	return order
+}
+
 func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, filename string) ([]byte, error) {
 	ns.membershipMu.RLock()
 	defer ns.membershipMu.RUnlock()
@@ -159,7 +185,7 @@ func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, 
 
 	var corrupted, unavailable bool
 
-	for i, addr := range replicas {
+	for _, addr := range ns.readOrder(replicas, time.Now()) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -171,14 +197,14 @@ func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, 
 		}
 
 		if err == nil {
-			if i > 0 {
+			if addr != replicas[0] {
 				replicaFailovers.Inc()
 			}
 
 			if contentReadLoggingEnabled() {
 				log.Printf("gRPC read file time: %.3f ms", durationMilliseconds(time.Since(start)))
 
-				if i > 0 {
+				if addr != replicas[0] {
 					log.Printf("Replica failover succeeded: %s", addr)
 				}
 			}
@@ -190,7 +216,16 @@ func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, 
 			log.Printf("Replica %s read failed: %v", addr, err)
 		}
 
-		replicaReadFailures.WithLabelValues(status.Code(err).String()).Inc()
+		code := status.Code(err)
+		replicaReadFailures.WithLabelValues(code.String()).Inc()
+		if code == codes.Unavailable || code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+			ns.cooldownMu.Lock()
+			if ns.unavailableUntil == nil {
+				ns.unavailableUntil = make(map[string]time.Time)
+			}
+			ns.unavailableUntil[addr] = time.Now().Add(replicaCooldown)
+			ns.cooldownMu.Unlock()
+		}
 
 		switch status.Code(err) {
 		case codes.DataLoss:
@@ -529,6 +564,11 @@ func (ns *NetworkVideoContentService) changeMembership(ctx context.Context, addr
 	ns.mu.Lock()
 	ns.ring, ns.storageServers = proposedRing, proposedServers
 	ns.mu.Unlock()
+	if !adding {
+		ns.cooldownMu.Lock()
+		delete(ns.unavailableUntil, addr)
+		ns.cooldownMu.Unlock()
+	}
 
 	if ns.membershipStore != nil {
 		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)

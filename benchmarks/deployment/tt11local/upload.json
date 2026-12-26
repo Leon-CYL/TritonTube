@@ -1,0 +1,6 @@
+{
+  "ack": 1.008989499998279,
+  "ready": 100.18206562499836,
+  "before": "17113088\nusage_usec 56587\nuser_usec 33711\nsystem_usec 22875\nnice_usec 0\nnr_periods 3\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0\nlow 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0",
+  "after": "322555904\nusage_usec 193315696\nuser_usec 190071730\nsystem_usec 3243965\nnice_usec 0\nnr_periods 1005\nnr_throttled 936\nthrottled_usec 36105072\nnr_bursts 0\nburst_usec 0\nlow 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0"
+}

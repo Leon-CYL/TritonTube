@@ -56,17 +56,38 @@ status. A successful response after all three replica writes looks like this.
 
 Only `READY` jobs include a playback URL. Both `READY` and `FAILED` stop the
 page refresh. Unknown jobs return 404. Duplicate uploads return 409.
-Two local workers process jobs. Four slots are shared by staging and queued
+By default two local workers process jobs. Four slots are shared by staging and queued
 uploads. A full queue returns 503 with `Retry-After: 5`.
 
 The in-memory queue is lost after an unexpected process crash. Stale
 `UPLOADING` reservations may require manual recovery. There are no automatic
 job retries or distributed transcoding workers.
 
+## Resource settings
+
+Set these environment variables before starting the web server or running
+`docker compose up -d web`. Restart or recreate the service after changes.
+
+| Variable | Default | Constrained trial | Accepted values |
+|---|---:|---:|---|
+| `TRANSCODE_WORKERS` | 2 | 1 | 1–64 |
+| `FFMPEG_THREADS` per video encoder | 2 | 2 | 1–64 |
+| `UPLOAD_WORKERS` per DASH upload | 64 | 8 | 1–256 |
+| `TRANSCODE_QUEUE_CAPACITY` | 4 | 2 | 1–1024 |
+| `MIGRATION_WORKERS` | 8 | 4 | Positive integer |
+
+Invalid settings fall back to defaults. The trial settings are a local
+starting point. A queue slot covers both staging and waiting. FFmpeg can
+also create decoder and other threads.
+
 ## Migration safety and limitations
 
-Each file has three distinct physical replicas. Reads try the primary first
-and can fall back to another copy on failure or CRC32C mismatch. Use a fresh
+Each file has three distinct physical replicas. Reads normally try the primary first.
+After a connectivity failure or read deadline, this web process puts that
+node last for five seconds. The first stalled read can still wait three
+seconds. All assigned nodes remain eligible as fallbacks, even if every
+node is cooling down. A checksum mismatch triggers a retry for that file
+without penalizing other files. Cooldowns never change etcd membership. Use a fresh
 cluster or backfill legacy files before changing membership.
 
 Membership changes block storage operations while the coordinator inventories
