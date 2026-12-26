@@ -4,7 +4,7 @@
 
 Build a fault-tolerant distributed video storage and streaming system with virtual-node consistent hashing, safe rebalancing, data integrity verification, simple replication, asynchronous transcoding, observability, and AWS deployment.
 
-**Remaining scope:** 14 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
+**Remaining scope:** 12 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
 
 ## Stage 0 — Baseline
 
@@ -116,8 +116,8 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 
 | ID | Task | Status |
 |---|---|---|
-| 10.1 | Integrate Prometheus and expose essential metrics | ⬜ |
-| 10.2 | Add Prometheus and Grafana to Docker Compose and create one dashboard | ⬜ |
+| 10.1 | Integrate Prometheus and expose essential metrics | ✅ |
+| 10.2 | Add Prometheus and Grafana to Docker Compose and create one dashboard | ✅ |
 
 **Scope:** Monitor request count and latency, storage bytes per node, cache hits and misses, checksum failures, and replica read failovers.
 
@@ -166,7 +166,7 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 | 7 | CRC32C Data Integrity Verification | ✅ |
 | 8 | Simple Data Replication and Fault Tolerance | ✅ |
 | 9 | Asynchronous Video Transcoding | ✅ |
-| 10 | Prometheus and Grafana | ⬜ |
+| 10 | Prometheus and Grafana | ✅ |
 | 11 | Performance Evaluation | ⬜ |
 | 12 | AWS Deployment | ⬜ |
 | 13 | Documentation and Portfolio Preparation | ⬜ |

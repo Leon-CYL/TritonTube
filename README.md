@@ -118,6 +118,30 @@ internal port. Keep the listener private.
 - `tritontube_storage_checksum_failures_total` counts every detected CRC32C
   mismatch, including repeated reads of the same file and migration reads.
 
+### Local monitoring
+
+```sh
+docker compose --profile monitoring up -d --build
+```
+
+Check [Prometheus targets](http://localhost:9090/targets) for the web server
+and three storage nodes. Prometheus scrapes every five seconds and retains
+up to three days or 1 GB of samples. Update `monitoring/prometheus.yml`
+when adding permanent nodes. A successful scrape confirms reachability
+only.
+
+Open [TritonTube — System Overview](http://localhost:3000/d/tritontube-overview)
+in Grafana. On a fresh volume, sign in with `admin` / `admin` and change the
+password immediately. Both monitoring ports bind to loopback. Edit the
+[dashboard JSON](monitoring/grafana/dashboards/tritontube.json) to persist changes.
+
+| Playback after recovery (five-minute history) | Corrupted replica and one offline node |
+|---|---|
+| [![Playback dashboard](monitoring/screenshots/normal.png)](monitoring/screenshots/normal.png) | [![Replica failover dashboard](monitoring/screenshots/fault.png)](monitoring/screenshots/fault.png) |
+
+The five-minute panels use Prometheus `increase()`, which can produce
+fractional estimates. The Redis hit rate needs cache traffic.
+
 ## Performance
 
 See the [single thread baseline](stat.md) for upload, playback, migration,
