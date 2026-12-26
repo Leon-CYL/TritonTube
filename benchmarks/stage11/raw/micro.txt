@@ -1,0 +1,20 @@
+goos: darwin
+goarch: arm64
+pkg: tritontube/internal/web
+cpu: Apple M1
+BenchmarkStageCRC/64-8         	   31107	      7744 ns/op	8463.13 MB/s
+BenchmarkStageCRC/64-8         	   31101	      7716 ns/op	8493.42 MB/s
+BenchmarkStageCRC/64-8         	   31112	      7813 ns/op	8387.92 MB/s
+BenchmarkStageCRC/64-8         	   31143	      8247 ns/op	7946.35 MB/s
+BenchmarkStageCRC/64-8         	   31120	      7726 ns/op	8482.72 MB/s
+BenchmarkStageCRC/256-8        	    7746	     31042 ns/op	8444.91 MB/s
+BenchmarkStageCRC/256-8        	    7700	     31077 ns/op	8435.25 MB/s
+BenchmarkStageCRC/256-8        	    7731	     30951 ns/op	8469.58 MB/s
+BenchmarkStageCRC/256-8        	    7759	     30984 ns/op	8460.60 MB/s
+BenchmarkStageCRC/256-8        	    7810	     31065 ns/op	8438.62 MB/s
+BenchmarkStageCRC/1024-8       	    1890	    124130 ns/op	8447.43 MB/s
+BenchmarkStageCRC/1024-8       	    1939	    123594 ns/op	8484.07 MB/s
+BenchmarkStageCRC/1024-8       	    1936	    124772 ns/op	8403.95 MB/s
+BenchmarkStageCRC/1024-8       	    1940	    132680 ns/op	7903.03 MB/s
+BenchmarkStageCRC/1024-8       	    1840	    127977 ns/op	8193.45 MB/s
+PASS

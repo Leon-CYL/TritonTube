@@ -1,0 +1,345 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/redis/go-redis/v9"
+	"google.golang.org/grpc"
+	"hash/crc32"
+	"io"
+	"log"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+	"tritontube/internal/proto"
+	"tritontube/internal/storage"
+)
+
+var fresh, syncMode bool
+var slots = make(chan struct{}, 2)
+var waits, finished sync.Map
+var ctx = context.Background()
+var payload = bytes.Repeat([]byte{73}, 256<<10)
+var sink uint32
+
+func BenchmarkStageCRC(b *testing.B) {
+	table := crc32.MakeTable(crc32.Castagnoli)
+	for _, n := range []int{64, 256, 1024} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			data := make([]byte, n<<10)
+			b.SetBytes(int64(len(data)))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				sink = crc32.Checksum(data, table)
+			}
+		})
+	}
+}
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+func check(ok bool) {
+	if !ok {
+		panic("verification failed")
+	}
+}
+func cpu() float64 {
+	var sum float64
+	for _, who := range []int{syscall.RUSAGE_SELF, syscall.RUSAGE_CHILDREN} {
+		var r syscall.Rusage
+		must(syscall.Getrusage(who, &r))
+		sum += float64(r.Utime.Nano()+r.Stime.Nano()) / 1e9
+	}
+	return sum
+}
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+type row map[string]any
+
+var enc *json.Encoder
+
+func record(label string, fn func() row) {
+	c := cpu()
+	start := time.Now()
+	r := fn()
+	r["seconds"] = time.Since(start).Seconds()
+	r["cpu"] = cpu() - c
+	b, e := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(os.Getpid())).Output()
+	must(e)
+	rss, e := strconv.Atoi(strings.TrimSpace(string(b)))
+	must(e)
+	r["rss"] = rss
+	r["label"] = label
+	must(enc.Encode(r))
+}
+func measure(label string, n int, fn func()) {
+	record(label, func() row {
+		a := make([]float64, n)
+		for i := range a {
+			start := time.Now()
+			fn()
+			a[i] = ms(time.Since(start))
+		}
+		return row{"ms": a}
+	})
+}
+func body(resp *http.Response, err error) ([]byte, int) {
+	must(err)
+	defer resp.Body.Close()
+	b, e := io.ReadAll(resp.Body)
+	must(e)
+	return b, resp.StatusCode
+}
+func get(url string) []byte {
+	b, status := body(http.Get(url))
+	if status != 200 {
+		panic(string(b))
+	}
+	return b
+}
+
+var counter atomic.Int32
+
+func upload(url string, clip []byte) row {
+	id := fmt.Sprintf("bench%s-%d", os.Getenv("ROUND"), counter.Add(1))
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	f, e := w.CreateFormFile("file", id+".mp4")
+	must(e)
+	_, e = f.Write(clip)
+	must(e)
+	must(w.Close())
+	start := time.Now()
+	b, code := body(http.Post(url+"/upload", w.FormDataContentType(), &buf))
+	ack := ms(time.Since(start))
+	if code == 503 {
+		return row{"code": code, "ack": ack}
+	}
+	if code != 200 && code != 202 {
+		panic(string(b))
+	}
+	for i := 0; i < 9000; i++ {
+		if t, ok := finished.Load(id); ok {
+			wait, _ := waits.Load(id)
+			return row{"id": id, "ack": ack, "ready": ms(t.(time.Time).Sub(start)), "wait": ms(wait.(time.Duration)), "code": code}
+		}
+		time.Sleep(time.Millisecond * 5)
+	}
+	panic(id)
+}
+func TestStage11(t *testing.T) {
+	log.SetOutput(io.Discard)
+	out, e := os.Create(os.Getenv("RESULT"))
+	must(e)
+	defer out.Close()
+	enc = json.NewEncoder(out)
+	round, _ := strconv.Atoi(os.Getenv("ROUND"))
+	order := []bool{false, true}
+	if round%2 == 1 {
+		order = []bool{true, false}
+	}
+	clip, e := os.ReadFile(os.Getenv("CLIP"))
+	must(e)
+	meta, e := NewEtcdVideoMetadataService([]string{"127.0.0.1:18379"})
+	must(e)
+	defer meta.Close()
+	roots := map[string]string{}
+	servers := map[string]*grpc.Server{}
+	var stall atomic.Value
+	stall.Store("")
+	addrs := []string{"127.0.0.1:18141", "127.0.0.1:18142", "127.0.0.1:18143"}
+	startNode := func(addr string) {
+		lis, e := net.Listen("tcp", addr)
+		must(e)
+		g := grpc.NewServer(grpc.UnaryInterceptor(func(c context.Context, r any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+			if q, ok := r.(*proto.ReadRequest); ok {
+				if q.VideoId == "memory" {
+					return &proto.ReadResponse{Data: payload}, nil
+				}
+				if stall.Load() == addr+"/"+q.Filename {
+					<-c.Done()
+					return nil, c.Err()
+				}
+			}
+			return h(c, r)
+		}))
+		proto.RegisterVideoContentStorageServiceServer(g, storage.NewStorageServer(roots[addr]))
+		servers[addr] = g
+		go g.Serve(lis)
+	}
+	for _, addr := range addrs {
+		roots[addr] = t.TempDir()
+		startNode(addr)
+	}
+	defer func() {
+		for _, g := range servers {
+			g.Stop()
+		}
+	}()
+	ns := NewNetworkVideoContentService(addrs)
+	defer ns.Close()
+	s := NewServer(meta, ns)
+	s.StartTranscodeWorkers()
+	defer s.StopTranscodeWorkers(ctx)
+	web := httptest.NewServer(s.httpServer.Handler)
+	defer web.Close()
+	id := upload(web.URL, clip)["id"].(string)
+	path := "/content/" + id + "/"
+	url := web.URL + path
+	file := "chunk-0-00001.m4s"
+	valid := get(url + file)
+	must(enc.Encode(row{"label": "segment", "bytes": len(valid), "clip": len(clip)}))
+	for _, mode := range order {
+		fresh = mode
+		label := strconv.FormatBool(mode)
+		record("dial-"+label, func() row {
+			var dial, rpc, all []float64
+			for i := 0; i < 1000; i++ {
+				start := time.Now()
+				client, close, e := ns.dialNode(ctx, addrs[0])
+				must(e)
+				mid := time.Now()
+				res, e := client.ReadFile(ctx, &proto.ReadRequest{VideoId: "memory", Filename: file})
+				must(e)
+				end := time.Now()
+				must(close())
+				check(len(res.Data) == len(payload))
+				all = append(all, ms(time.Since(start)))
+				dial = append(dial, ms(mid.Sub(start)))
+				rpc = append(rpc, ms(end.Sub(mid)))
+			}
+			return row{"ms": all, "dial": dial, "rpc": rpc}
+		})
+		measure("http-"+label, 1000, func() { check(bytes.Equal(get(url+file), valid)) })
+		fresh = false
+		// New client pool after per-call connections closed.
+		must(ns.Close())
+		ns = NewNetworkVideoContentService(addrs)
+		s.contentService = ns
+	}
+	defer ns.Close()
+	for _, mode := range order {
+		storage.Plain = mode
+		name := fmt.Sprintf("plain-%t", mode)
+		srv := storage.NewStorageServer(t.TempDir())
+		measure("write-"+name, 1000, func() {
+			_, e := srv.WriteFile(ctx, &proto.WriteRequest{VideoId: name, Filename: file, Data: payload})
+			must(e)
+		})
+		measure("read-"+name, 1000, func() {
+			r, e := srv.ReadFile(ctx, &proto.ReadRequest{VideoId: name, Filename: file})
+			must(e)
+			check(len(r.Data) == len(payload))
+		})
+	}
+	storage.Plain = false
+	for _, one := range order {
+		replicationFactor = 3
+		if one {
+			replicationFactor = 1
+		}
+		name := fmt.Sprintf("rf%d", replicationFactor)
+		measure(name, 500, func() { must(ns.Write(ctx, name, file, payload)) })
+		var size int64
+		for _, root := range roots {
+			if info, e := os.Stat(filepath.Join(root, name, file)); e == nil {
+				size += info.Size()
+			}
+		}
+		check(size == int64(replicationFactor*(len(payload)+4)))
+		record("upload-"+name, func() row { r := upload(web.URL, clip); r["bytes"] = size; return r })
+	}
+	replicationFactor = 3
+	for _, syncOn := range order {
+		syncMode = syncOn
+		for _, count := range []int{4, 9} {
+			record(fmt.Sprintf("burst-%t-%d", syncOn, count), func() row {
+				jobs := make(chan row, count)
+				for i := 0; i < count; i++ {
+					go func() { jobs <- upload(web.URL, clip) }()
+				}
+				var results []row
+				for i := 0; i < count; i++ {
+					results = append(results, <-jobs)
+				}
+				return row{"jobs": results}
+			})
+		}
+	}
+	syncMode = false
+	for _, docker := range order {
+		addr := "127.0.0.1:16381"
+		kind := "native"
+		if docker {
+			addr = "127.0.0.1:16382"
+			kind = "docker"
+		}
+		rc := redis.NewClient(&redis.Options{Addr: addr, PoolSize: 1})
+		defer rc.Close()
+		key := segmentCacheKey(id, file)
+		must(rc.Set(ctx, key, valid, time.Hour).Err())
+		measure("get-"+kind, 1000, func() { v, e := rc.Get(ctx, key).Bytes(); must(e); check(bytes.Equal(v, valid)) })
+		measure("absent-"+kind, 1000, func() { check(rc.Get(ctx, key+"missing").Err() == redis.Nil) })
+		cache := NewCachedContentService(ns, rc, time.Hour)
+		cached := httptest.NewServer(NewServer(meta, cache).httpServer.Handler)
+		hit := func() { check(bytes.Equal(get(cached.URL+path+file), valid)) }
+		measure("hit-"+kind, 1000, hit)
+		record("miss-"+kind, func() row {
+			var a []float64
+			for i := 0; i < 500; i++ {
+				must(rc.Del(ctx, key).Err())
+				start := time.Now()
+				hit()
+				a = append(a, ms(time.Since(start)))
+			}
+			return row{"ms": a, "stats": cache.Stats()}
+		})
+		check(cache.Stats().Hits == 1000 && cache.Stats().Misses == 500 && cache.Stats().Errors == 0)
+		cached.Close()
+	}
+	replicas, e := ns.FindReplicas(id + "/" + file)
+	must(e)
+	primary := replicas[0]
+	target := filepath.Join(roots[primary], id, file)
+	original, e := os.ReadFile(target)
+	must(e)
+	must(os.WriteFile(filepath.Join(t.TempDir(), "backup"), original, 0600))
+	defer func() { must(os.WriteFile(target, original, 0600)) }()
+	fault := func(name string, n int) {
+		measure(name, n, func() { check(bytes.Equal(get(url+file), valid)) })
+		cmd := exec.Command("ffmpeg", "-v", "error", "-xerror", "-i", url+"manifest.mpd", "-map", "0:v:0", "-map", "0:a:0", "-f", "streamhash", "-hash", "sha256", "-")
+		cmd.Stderr = os.Stderr
+		hash, e := cmd.Output()
+		must(e)
+		check(bytes.Count(hash, []byte("SHA256=")) == 2)
+		must(enc.Encode(row{"label": "decode-" + name, "hash": string(hash)}))
+	}
+	fault("healthy", 1000)
+	damaged := bytes.Clone(original)
+	damaged[4] ^= 1
+	must(os.WriteFile(target, damaged, 0600))
+	fault("corrupt", 1000)
+	must(os.WriteFile(target, original, 0600))
+	stall.Store(primary + "/" + file)
+	fault("timeout", 3)
+	stall.Store("")
+	servers[primary].Stop()
+	fault("offline", 1000)
+	servers[replicas[1]].Stop()
+	fault("two-down", 1000)
+}

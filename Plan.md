@@ -4,7 +4,7 @@
 
 Build a fault-tolerant distributed video storage and streaming system with virtual-node consistent hashing, safe rebalancing, data integrity verification, simple replication, asynchronous transcoding, observability, and AWS deployment.
 
-**Remaining scope:** 12 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
+**Remaining scope:** 6 required subtasks. All previously completed tasks are preserved; no remaining stages are optional.
 
 ## Stage 0 — Baseline
 
@@ -123,14 +123,18 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 
 ## Stage 11 — Performance Evaluation
 
+[Measurements and graphs](stat.md#stage-11--performance-evaluation) · [Replay scripts](benchmarks/stage11) · Git tag `stage-11-performance`
+
 | ID | Task | Status |
 |---|---|---|
-| 11.1 | Single node position vs. 32 virtual nodes — storage distribution and load imbalance | ⬜ |
-| 11.2 | New vs. persistent gRPC connections — throughput and p50/p99 latency | ⬜ |
-| 11.3 | CRC32C disabled vs. enabled — read/write throughput and latency | ⬜ |
-| 11.4 | Single copy vs. three replicas — write latency and storage overhead | ⬜ |
-| 11.5 | Normal operation vs. node failure and corruption — read availability and failover latency | ⬜ |
-| 11.6 | Consolidate benchmark results and generate graphs | ⬜ |
+| 11.1 | Single node position vs. 32 virtual nodes — storage distribution and load imbalance | ✅ |
+| 11.2 | New vs. persistent gRPC connections — throughput and p50/p99 latency | ✅ |
+| 11.3 | CRC32C disabled vs. enabled — read/write throughput and latency | ✅ |
+| 11.4 | Single copy vs. three replicas — write latency and storage overhead | ✅ |
+| 11.5 | Normal operation vs. node failure and corruption — read availability and failover latency | ✅ |
+| 11.6 | Compare native Redis, Docker Redis and cache-off reads | ✅ |
+| 11.7 | Compare synchronous and asynchronous upload bursts | ✅ |
+| 11.8 | Consolidate benchmark results and generate graphs | ✅ |
 
 **Scope:** Preserve pre-change Git tags or measurements as features are introduced. Use reproducible workloads and distinguish uncached storage reads from cache hits. Measure the single-copy implementation using the pre-replication revision.
 
@@ -167,7 +171,7 @@ Build a fault-tolerant distributed video storage and streaming system with virtu
 | 8 | Simple Data Replication and Fault Tolerance | ✅ |
 | 9 | Asynchronous Video Transcoding | ✅ |
 | 10 | Prometheus and Grafana | ✅ |
-| 11 | Performance Evaluation | ⬜ |
+| 11 | Performance Evaluation | ✅ |
 | 12 | AWS Deployment | ⬜ |
 | 13 | Documentation and Portfolio Preparation | ⬜ |
 

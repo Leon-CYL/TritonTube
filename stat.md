@@ -390,3 +390,154 @@ healthy copies makes a file unavailable. Planned migrations require reachable
 members. Uploads need all three acknowledgments, and cleanup is best effort.
 
 Performance evaluation is deferred to Stage 11.
+
+# Stage 11 — Performance evaluation
+
+2026-12-25 · [Stage 10 control](https://github.com/Leon-CYL/TritonTube/commit/d0f2b718f8dfeef50a2779ce957b6653f70824c6) · [Replay instructions](benchmarks/stage11/README.md) · [Raw measurements](benchmarks/stage11/raw) · [Per-round results and standard deviations](benchmarks/stage11/report/summary.csv)
+
+### Setup and interpretation
+
+- Apple M1, eight logical cores, 8 GiB RAM, macOS 14.6.1, Go 1.27.3, Python 3.13.7, FFmpeg 7.1.1, etcd 3.6.2. Docker Engine 29.10.2 had eight CPUs and 4,106,539,008 bytes of VM memory. Redis 8.12.2 used libc natively and jemalloc in the Alpine container. Monitoring of the separate development cluster stayed unchanged. No scrapes targeted the benchmark servers.
+- One warm-up round preceded five fresh Go processes with new storage directories and video IDs. They shared dedicated etcd and Redis processes. The harness reversed paired case order on odd rounds. It used one temporary source tree with switches for connection reuse, file format, replication and synchronous processing. Logging went to a discard writer. The OS page cache remained warm.
+- The host client, HTTP handler and three storage servers shared a Go process, communicating over loopback TCP. HTTP tests included metadata lookup in real etcd, body transfer and byte validation. Reads used one sequential keep-alive client and one 784,252-byte DASH segment. Uploads used a 576,106-byte excerpt from Lec01-Part1, requested at 60 seconds for eight seconds with stream copy. In-memory gRPC and filesystem cases used 256 KiB to isolate costs. Absolute rates across different payloads are not directly comparable.
+- Each read or local write case used 1,000 samples per round, except 500 forced HTTP misses, 500 replicated writes and three real deadline stalls. Tables show means of round metrics, including nearest-rank percentiles calculated separately per round. ± denotes sample SD across rounds. Latencies are milliseconds unless labeled otherwise. The timeout p95 and p99 are round maxima with too few samples to characterize the tail.
+- CPU includes the Go client, web, storage and completed child processes such as FFmpeg. One core is 100%. External etcd and Redis are excluded. RSS is the Go process at case end, including retained heap, excluding FFmpeg. It cannot establish peak memory or isolate individual services. The CSV includes the spread of each measurement. The short bursts and single-client reads measure local behavior, not production capacity.
+
+![Storage and transport comparisons](benchmarks/stage11/report/storage.png)
+
+## 11.1 Placement
+
+| Positions | Files A/B/C | Bytes A/B/C | Min–max byte share | Max/mean bytes | DASH moved | 100k keys moved |
+|---|---|---|---|---|---|---|
+| 1 | 483 / 109 / 481 | 39,963,789 / 8,905,414 / 40,628,507 | 9.95–45.40% | 1.362× | 11.00% | 10.858% |
+| 32 | 362 / 349 / 362 | 30,161,322 / 29,754,934 / 29,581,454 | 33.05–33.70% | 1.011× | 32.81% | 33.478% |
+
+The synthetic run reproduced the Stage 2 counts. DASH uses all four lecture files remuxed with stream copy and four-second target segments. It models one primary per key, excluding CRC headers. Adding node-d:9004 and removing it again move the same keys in opposite directions. The one-position fourth node takes a small share here. Better balance came with more movement for these addresses.
+
+## 11.2 Connection reuse
+
+| Case | Ops/s ± SD | Mean ms | p50 | p95 | p99 | CPU % | RSS MiB |
+|---|---|---|---|---|---|---|---|
+| Memory, new | 1,813.5 ± 164.0 | 0.555 | 0.490 | 0.822 | 1.091 | 159.5 | 56.2 |
+| Memory, pooled | 4,458.8 ± 556.1 | 0.227 | 0.194 | 0.373 | 0.602 | 197.6 | 55.9 |
+| HTTP, new | 544.9 ± 25.0 | 1.838 | 1.770 | 2.244 | 3.370 | 183.1 | 55.6 |
+| HTTP, pooled | 775.3 ± 19.1 | 1.290 | 1.264 | 1.560 | 1.871 | 201.4 | 56.3 |
+
+| Memory RPC | Dial to READY ms | ReadFile ms |
+|---|---|---|
+| New | 0.162 ± 0.006 | 0.356 ± 0.050 |
+| Pooled | 0.002 ± 0.001 | 0.224 ± 0.030 |
+
+Pooling increased in-memory throughput 2.46×. The control returns a fixed payload before disk access, without HTTP, Redis or etcd. The dial measurement includes connection acquisition through transport readiness. Per-call teardown is included in overall time. Even after readiness, the first RPC took longer. The pooled HTTP path gained 42.3% throughput and reduced p99 by 44.5%. Metadata, disk, HTTP and larger transfers still consume time. Earlier Stage 5 uncached throughput also improved, but those revisions changed several features. A cache hit bypasses storage gRPC entirely, so the earlier Docker Redis regression cannot measure connection reuse.
+
+## 11.3 CRC32C
+
+| Case | Ops/s ± SD | Mean ms | p50 | p95 | p99 | CPU % | RSS MiB |
+|---|---|---|---|---|---|---|---|
+| Read plain | 16,638.6 ± 2,869.9 | 0.061 | 0.040 | 0.184 | 0.341 | 210.3 | 44.5 |
+| Read CRC32C | 10,101.8 ± 638.0 | 0.099 | 0.077 | 0.263 | 0.437 | 178.8 | 47.3 |
+| Write plain | 177.0 ± 7.8 | 5.656 | 5.598 | 7.355 | 9.423 | 25.4 | 41.8 |
+| Write CRC32C | 174.1 ± 18.0 | 5.794 | 5.606 | 8.232 | 10.563 | 25.6 | 46.8 |
+
+| CRC32C input | Checksum µs ± SD |
+|---|---|
+| 64 KiB | 7.849 ± 0.226 |
+| 256 KiB | 31.024 ± 0.054 |
+| 1024 KiB | 126.631 ± 3.786 |
+
+Each protected 256 KiB file adds 4 bytes (0.00153%). The handler experiment includes the header allocation and copy. The microbenchmark times only Go CRC32C on a reused buffer.
+
+CRC verification added about 38 µs to a warm read and reduced direct handler throughput by 39%. A 31 µs checksum accounts for much of that difference. The write gap was smaller than the run-to-run variation. These are repeated atomic replacements and warm reads on a local filesystem.
+
+## 11.4 Replication
+
+| Case | Ops/s ± SD | Mean ms | p50 | p95 | p99 | CPU % | RSS MiB |
+|---|---|---|---|---|---|---|---|
+| RF1 logical | 130.9 ± 19.0 | 7.769 | 6.555 | 12.632 | 24.928 | 37.4 | 50.7 |
+| RF3 logical | 78.7 ± 4.3 | 12.739 | 12.365 | 17.355 | 20.359 | 53.3 | 53.8 |
+
+| RF | Physical writes/s | Bytes on disk per key | Upload to READY ms | Upload CPU % | Upload RSS MiB |
+|---|---|---|---|---|---|
+| 1 | 130.9 | 262148 | 673.32 ± 80.21 | 208.2 ± 24.9 | 49.9 ± 8.2 |
+| 3 | 236.0 | 786444 | 734.45 ± 99.03 | 195.5 ± 17.2 | 54.7 ± 2.6 |
+
+Physical throughput counts acknowledged copies. Each logical write waits for every assigned node. The separate upload trial includes FFmpeg.
+
+RF3 tripled the verified file footprint and cut logical throughput by 40%. The increase in mean single-video READY time was smaller than the round variability. Five uploads per condition do not establish a stable upload penalty.
+
+![Playback and upload comparisons](benchmarks/stage11/report/playback.png)
+
+## 11.5 Replica failures
+
+| Case | Ops/s ± SD | Mean ms | p50 | p95 | p99 | CPU % | RSS MiB |
+|---|---|---|---|---|---|---|---|
+| healthy | 724.6 ± 44.1 | 1.384 | 1.322 | 1.898 | 2.638 | 196.8 | 64.9 |
+| offline | 716.2 ± 15.1 | 1.396 | 1.345 | 1.857 | 2.221 | 198.9 | 52.0 |
+| timeout | 0.3 ± 0.0 | 3006.565 | 3006.267 | 3008.316 | 3008.316 | 0.3 | 48.9 |
+| corrupt | 585.0 ± 5.4 | 1.709 | 1.663 | 2.180 | 2.737 | 192.9 | 60.3 |
+| two-down | 695.6 ± 43.1 | 1.442 | 1.374 | 1.980 | 2.737 | 194.8 | 51.4 |
+
+| Primary condition | Successful reads / attempts | Mean extra ms | Decoded streams |
+|---|---|---|---|
+| healthy | 5000/5000 | +0.000 | Video and audio match |
+| offline | 5000/5000 | +0.013 | Video and audio match |
+| timeout | 15/15 | +3005.181 | Video and audio match |
+| corrupt | 5000/5000 | +0.325 | Video and audio match |
+| two-down | 5000/5000 | +0.058 | Video and audio match |
+
+With Redis off, every HTTP payload matched the healthy segment. FFmpeg decoded the complete clip over HTTP in every condition. Both stream hashes matched across all 25 measured decodes. The test backed up one primary segment, flipped a payload bit, restored it, then stalled the primary RPC until cancellation. It finally stopped the primary and then its successor. Stopped loopback listeners generally fail fast. A stalled primary instead consumed the full three-second deadline before fallback. The 15 timeout reads demonstrate this cost but cannot establish high-percentile reliability.
+
+## 11.6 Redis
+
+| Case | Ops/s ± SD | Mean ms | p50 | p95 | p99 | CPU % | RSS MiB |
+|---|---|---|---|---|---|---|---|
+| HTTP cache off | 775.3 ± 19.1 | 1.290 | 1.264 | 1.560 | 1.871 | 201.4 | 56.3 |
+| Native GET hit | 4,929.9 ± 242.2 | 0.203 | 0.162 | 0.388 | 0.547 | 167.9 | 78.4 |
+| Docker GET hit | 214.3 ± 12.5 | 4.678 | 3.657 | 8.324 | 10.660 | 34.1 | 85.8 |
+| Native GET absent | 30,888.7 ± 670.3 | 0.032 | 0.031 | 0.040 | 0.050 | 56.6 | 78.4 |
+| Docker GET absent | 3,325.3 ± 52.1 | 0.300 | 0.295 | 0.350 | 0.425 | 14.1 | 82.6 |
+| Native HTTP hit | 1,405.1 ± 46.9 | 0.712 | 0.693 | 0.947 | 1.155 | 191.6 | 78.6 |
+| Docker HTTP hit | 171.7 ± 19.7 | 5.894 | 4.760 | 10.188 | 14.047 | 47.7 | 63.7 |
+| Native HTTP miss | 610.5 ± 29.6 | 1.641 | 1.593 | 2.106 | 2.704 | 177.5 | 79.3 |
+| Docker HTTP miss | 147.3 ± 3.4 | 6.791 | 6.649 | 9.114 | 12.493 | 70.2 | 60.6 |
+
+Cache-off reuses the pooled HTTP control. Each Redis client reused a single TCP connection from the Mac. Warm reads hit 5,000/5,000 times per deployment. Forced cold reads missed 2,500/2,500 times with zero cache errors. Each cold request includes the refill. Its latency and rate exclude setup DELs, while resource samples include them. The isolated GET hit includes payload validation. Absent GETs return no payload.
+
+### Where the Redis time goes
+
+| GET bytes | Host | Client µs ± SD | Redis command µs ± SD |
+|---|---|---|---|
+| 64 | native | 52.51 ± 23.76 | 0.24 ± 0.08 |
+| 64 | docker | 273.57 ± 38.48 | 0.71 ± 0.03 |
+| 65,536 | native | 61.48 ± 13.69 | 0.27 ± 0.09 |
+| 65,536 | docker | 709.32 ± 72.56 | 1.23 ± 0.19 |
+| 262,144 | native | 78.15 ± 7.26 | 0.28 ± 0.04 |
+| 262,144 | docker | 1,715.14 ± 85.60 | 2.64 ± 0.19 |
+| 784,252 | native | 148.14 ± 20.12 | 0.30 ± 0.05 |
+| 784,252 | docker | 4,342.68 ± 355.64 | 4.01 ± 0.26 |
+
+![GET client and server timing](benchmarks/stage11/report/redis.png)
+
+A separate sweep used 10 warm-up GETs and 200 timed GETs per size per round after discarding round zero. It measured client time through byte retrieval without the full equality check. Redis INFO commandstats supplied server command time. For the largest payload, Docker client elapsed time was 4.34 ms while server GET processing averaged 4.01 µs. The difference grew with payload size. This reproduces the earlier direction of the regression even without HTTP, etcd or storage.
+
+Native hits improved HTTP throughput by 81% over cache-off. Docker hits reduced it by 78%. The host-to-VM path, socket buffering, client decoding and memory copies are plausible contributors. Redis command timing excludes some response I/O. The operating systems and allocators also differ. The measurements cannot assign the entire gap to Docker networking. Benchmark the intended deployment path before enabling Redis there.
+
+## 11.7 Upload bursts
+
+| Pipeline / offered | HTTP ms ± SD | READY ms ± SD | Wait ms | Videos/min | 503s | CPU % | RSS MiB |
+|---|---|---|---|---|---|---|---|
+| Sync / 4 | 1,290.86 ± 72.87 | 1,279.65 ± 66.42 | 432.75 ± 35.09 | 140.77 ± 7.34 | 0/20 | 391.3 ± 25.7 | 83.6 ± 10.3 |
+| Async / 4 | 13.12 ± 1.20 | 1,347.79 ± 181.34 | 442.81 ± 47.89 | 132.94 ± 17.42 | 0/20 | 374.3 ± 45.5 | 82.8 ± 19.6 |
+| Sync / 9 | 1,293.39 ± 38.93 | 1,283.71 ± 38.77 | 433.25 ± 19.08 | 139.63 ± 2.88 | 25/45 | 390.9 ± 13.4 | 91.6 ± 6.4 |
+| Async / 9 | 20.06 ± 6.88 | 1,274.76 ± 62.00 | 423.36 ± 28.60 | 140.08 ± 5.77 | 25/45 | 393.9 ± 16.0 | 87.2 ± 13.1 |
+
+Both variants reserve one of four staging slots and allow two concurrent processors. The sync control calls the same processor inline after waiting for a slot. Async workers take submitted jobs from the queue. Wait measures staging completion to processing start. READY is recorded after etcd completion. HTTP and READY means include accepted jobs only. Videos/min normalizes completed jobs over each burst's elapsed time, including the client's completion polling interval of up to 5 ms.
+
+With four simultaneous clients, async reduced acknowledgment time by 99.0% but showed no clear completion advantage. With nine, both rejected 55.6% at admission. This simultaneous burst filled staging slots before workers could absorb more work. It does not measure sustained queue capacity.
+
+## 11.8 Findings for a résumé
+
+- Improved uncached HTTP read throughput by 42% and reduced p99 latency by 44% through gRPC connection reuse in a five-round local video benchmark.
+- Balanced 1,073 DASH files across three nodes using 32 virtual positions per node, reducing peak-to-mean byte load from 1.36× to 1.01×.
+- Verified 15,015 successful fault-injected reads across four failure modes, including two unavailable replicas, with matching decoded audio and video hashes.
+- Reduced mean upload acknowledgment from 1.29 seconds to 13 ms for four concurrent short video uploads using two asynchronous workers.

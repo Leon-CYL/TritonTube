@@ -1,0 +1,68 @@
+// Compare client elapsed time with the server's aggregate GET command time.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/redis/go-redis/v9"
+	"os"
+	"strings"
+	"time"
+)
+
+var ctx = context.Background()
+
+func must(e error) {
+	if e != nil {
+		panic(e)
+	}
+}
+func stats(c *redis.Client) (int64, int64) {
+	text, e := c.Info(ctx, "commandstats").Result()
+	must(e)
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "cmdstat_get:") {
+			var calls, us int64
+			_, e = fmt.Sscanf(line, "cmdstat_get:calls=%d,usec=%d,", &calls, &us)
+			must(e)
+			return calls, us
+		}
+	}
+	panic("GET stats missing")
+}
+func main() {
+	enc := json.NewEncoder(os.Stdout)
+	for round := 0; round <= 5; round++ {
+		for i := 0; i < 2; i++ {
+			pos := (round + i) % 2
+			c := redis.NewClient(&redis.Options{Addr: fmt.Sprintf("127.0.0.1:%d", 16381+pos), PoolSize: 1})
+			for _, n := range []int{64, 65536, 262144, 784252} {
+				must(c.Set(ctx, "probe", make([]byte, n), 0).Err())
+				get := func() {
+					data, e := c.Get(ctx, "probe").Bytes()
+					must(e)
+					if len(data) != n {
+						panic("wrong payload size")
+					}
+				}
+				for j := 0; j < 10; j++ {
+					get()
+				}
+				before, start := stats(c)
+				var samples []int64
+				for j := 0; j < 200; j++ {
+					t := time.Now()
+					get()
+					samples = append(samples, time.Since(t).Nanoseconds())
+				}
+				after, end := stats(c)
+				if after-before != 200 {
+					panic("unexpected traffic")
+				}
+				must(enc.Encode(map[string]any{"round": round, "host": []string{"native", "docker"}[pos], "bytes": n, "ns": samples, "server_us": end - start}))
+			}
+			must(c.Close())
+		}
+	}
+}
