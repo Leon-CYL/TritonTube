@@ -148,6 +148,7 @@ func run() error {
 	}
 
 	server := web.NewServer(metadataService, contentService)
+	server.RegisterMetrics()
 	listenAddr := fmt.Sprintf("%s:%d", *host, *port)
 	lis, err := net.Listen("tcp", listenAddr)
 	if err != nil {

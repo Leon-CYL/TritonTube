@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -70,11 +71,14 @@ func NewServer(
 		mux:             mux,
 		jobQueue:        newTranscodeQueue(transcodeQueueCapacity),
 	}
-	mux.HandleFunc("/upload", s.handleUpload)
-	mux.HandleFunc("/jobs/", s.handleJobStatus)
-	mux.HandleFunc("/videos/", s.handleVideo)
-	mux.HandleFunc("/content/", s.handleVideoContent)
-	mux.HandleFunc("/", s.handleIndex)
+
+	mux.Handle("/metrics", promhttp.Handler())
+	mux.Handle("/upload", instrumentHTTP("/upload", s.handleUpload))
+	mux.Handle("/jobs/", instrumentHTTP("/jobs/", s.handleJobStatus))
+	mux.Handle("/videos/", instrumentHTTP("/videos/", s.handleVideo))
+	mux.Handle("/content/", instrumentHTTP("/content/", s.handleVideoContent))
+	mux.Handle("/", instrumentHTTP("/", s.handleIndex))
+
 	s.httpServer = &http.Server{
 		Handler: s.trackRequests(mux),
 	}

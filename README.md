@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Leon-CYL/TritonTube/actions/workflows/ci.yml/badge.svg)](https://github.com/Leon-CYL/TritonTube/actions/workflows/ci.yml)
 ![Core coverage](https://img.shields.io/badge/core%20coverage-43.0%25-yellow)
-[![Go](https://img.shields.io/badge/Go-1.24.1-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.26.0-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 
 TritonTube is a distributed video-streaming application written in Go. It
 transcodes uploaded videos into MPEG-DASH content with FFmpeg, distributes
@@ -86,6 +86,37 @@ only after etcd confirms the failed upload. An unconfirmed failure preserves
 replicas for manual review. Cleanup is best effort. Unreachable or
 removed nodes and late RPC completions can leave orphaned files. Check that
 timed-out deletions have finished before reusing those paths.
+
+## Prometheus metrics
+
+Scrape `GET /metrics` on the web server. Keep this endpoint private in
+production. It exposes application, Go runtime and process metrics without
+authentication. To inspect the application metrics locally, run
+
+```sh
+curl -fsS http://localhost:8080/metrics | grep '^tritontube_'
+```
+
+Queue depth counts waiting jobs. Reserved slots include waiting jobs and
+uploads still being staged. Active workers count jobs currently processing,
+including storage writes and cleanup. Job counters use the result labels
+`success` and `failed`. The queue wait and FFmpeg duration histograms use
+seconds. HTTP duration covers the request only. Cache counters appear when
+Redis caching is enabled.
+
+Each storage process serves its own `/metrics` on the configured host and
+port 9091. Use `--metrics-port` to assign distinct local ports or set it to
+`0` to disable the listener and scanner. Docker nodes can share the same
+internal port. Keep the listener private.
+
+- `tritontube_storage_bytes` sums regular file lengths at startup and every
+  30 seconds. It includes CRC32C headers, replica copies and leftover files,
+  excludes temporary atomic writes, and does not measure allocated blocks.
+- `tritontube_storage_scan_success` is 1 after a successful scan. A failed
+  scan sets it to 0 and retains the last successful byte count. Concurrent
+  changes can affect a scan. Scraping does not trigger another scan.
+- `tritontube_storage_checksum_failures_total` counts every detected CRC32C
+  mismatch, including repeated reads of the same file and migration reads.
 
 ## Performance
 

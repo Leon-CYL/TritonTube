@@ -171,6 +171,10 @@ func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, 
 		}
 
 		if err == nil {
+			if i > 0 {
+				replicaFailovers.Inc()
+			}
+
 			if contentReadLoggingEnabled() {
 				log.Printf("gRPC read file time: %.3f ms", durationMilliseconds(time.Since(start)))
 
@@ -185,6 +189,8 @@ func (ns *NetworkVideoContentService) Read(ctx context.Context, videoId string, 
 		if contentReadLoggingEnabled() {
 			log.Printf("Replica %s read failed: %v", addr, err)
 		}
+
+		replicaReadFailures.WithLabelValues(status.Code(err).String()).Inc()
 
 		switch status.Code(err) {
 		case codes.DataLoss:

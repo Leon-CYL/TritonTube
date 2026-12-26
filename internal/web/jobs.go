@@ -107,13 +107,20 @@ func (s *server) StartTranscodeWorkers() {
 
 				jobCtx, cancelJob := context.WithTimeout(ctx, transcodeJobTimeout)
 
+				wait := time.Since(job.queuedAt)
+				transcodeQueueWait.Observe(wait.Seconds())
 				log.Printf("Worker %d processing video %s", workerID, job.videoID)
-				log.Printf("Job queue wait time: %.3f ms", durationMilliseconds(time.Since(job.queuedAt)))
+				log.Printf("Job queue wait time: %.3f ms", durationMilliseconds(wait))
 
-				if err := s.processTranscodeJob(jobCtx, job); err != nil {
+				activeTranscodeWorkers.Inc()
+				err := s.processTranscodeJob(jobCtx, job)
+				activeTranscodeWorkers.Dec()
+				if err != nil {
+					transcodeJobs.WithLabelValues("failed").Inc()
 					log.Printf("Transcoding job %s failed: %v", job.videoID, err)
+				} else {
+					transcodeJobs.WithLabelValues("success").Inc()
 				}
-
 				cancelJob()
 			}
 		}(i)
@@ -194,7 +201,9 @@ func (s *server) processTranscodeJob(ctx context.Context, job transcodeJob) erro
 
 	start := time.Now()
 	output, err := cmd.CombinedOutput()
-	log.Printf("FFmpeg transcoding time: %.3f ms", durationMilliseconds(time.Since(start)))
+	elapsed := time.Since(start)
+	transcodeDuration.Observe(elapsed.Seconds())
+	log.Printf("FFmpeg transcoding time: %.3f ms", durationMilliseconds(elapsed))
 
 	if err != nil {
 		return fmt.Errorf("ffmpeg failed: %w: %s", err, output)

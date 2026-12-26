@@ -39,6 +39,7 @@ func decodeStoredFile(encoded []byte) ([]byte, error) {
 	actual := crc32.Checksum(data, checksumTable)
 
 	if expected != actual {
+		checksumFailures.Inc()
 		return nil, status.Error(codes.DataLoss, "CRC32C checksum mismatch")
 	}
 
